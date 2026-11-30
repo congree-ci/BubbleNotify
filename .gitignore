@@ -26,3 +26,7 @@ Thumbs.db
 # Local working files
 .backup/
 .todo.md
+
+# Published release artifacts
+!release/
+!release/*.apk
