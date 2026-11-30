@@ -20,6 +20,8 @@ final class MaterialSuggestionIcon extends Drawable {
     static final int LOCATION = 6;
     static final int KEEP_AWAKE = 7;
     static final int PHONE = 8;
+    static final int CALENDAR = 9;
+    static final int FLOAT = 10;
 
     private final int kind;
     private final int color;
@@ -76,6 +78,12 @@ final class MaterialSuggestionIcon extends Drawable {
                 break;
             case PHONE:
                 drawPhone(canvas);
+                break;
+            case CALENDAR:
+                drawCalendar(canvas);
+                break;
+            case FLOAT:
+                drawFloat(canvas);
                 break;
             case LINK:
             default:
@@ -177,6 +185,32 @@ final class MaterialSuggestionIcon extends Drawable {
     }
 
     /** Material "call" handset, filled. */
+    /** 悬浮小窗：两个叠放的圆角矩形。 */
+    private void drawFloat(Canvas canvas) {
+        android.graphics.Paint stroke = new android.graphics.Paint(fillPaint);
+        stroke.setStyle(android.graphics.Paint.Style.STROKE);
+        stroke.setStrokeWidth(1.5f);
+        stroke.setColor(android.graphics.Color.WHITE);
+        canvas.drawRoundRect(new android.graphics.RectF(5.2f, 6.4f, 15.4f, 14f), 2f, 2f, stroke);
+        android.graphics.RectF front = new android.graphics.RectF(9.4f, 10.4f, 19f, 18.4f);
+        canvas.drawRoundRect(front, 2f, 2f, fillPaint);
+        stroke.setColor(android.graphics.Color.WHITE);
+        canvas.drawRoundRect(front, 2f, 2f, stroke);
+    }
+
+    /** 日历：圆角方块 + 顶部横条 + 中间日期点。 */
+    private void drawCalendar(Canvas canvas) {
+        android.graphics.RectF body = new android.graphics.RectF(5.6f, 6.6f, 18.4f, 19f);
+        canvas.drawRoundRect(body, 2.4f, 2.4f, fillPaint);
+        android.graphics.Paint stroke = new android.graphics.Paint(fillPaint);
+        stroke.setStyle(android.graphics.Paint.Style.STROKE);
+        stroke.setStrokeWidth(1.2f);
+        stroke.setColor(android.graphics.Color.WHITE);
+        canvas.drawRoundRect(new android.graphics.RectF(5.6f, 9.6f, 18.4f, 19f), 2f, 2f, stroke);
+        canvas.drawRect(5.6f, 6.6f, 18.4f, 9.2f, stroke);
+        canvas.drawCircle(12f, 14.2f, 1.5f, stroke);
+    }
+
     private void drawPhone(Canvas canvas) {
         path.reset();
         path.moveTo(6.62f, 10.79f);
@@ -232,6 +266,10 @@ final class MaterialSuggestionIcon extends Drawable {
                 return Color.rgb(255, 179, 0);
             case PHONE:
                 return Color.rgb(67, 160, 71);
+            case CALENDAR:
+                return Color.rgb(67, 160, 71);
+            case FLOAT:
+                return Color.rgb(30, 136, 229);
             case LINK:
             default:
                 return Color.rgb(25, 118, 210);

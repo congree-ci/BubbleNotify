@@ -284,7 +284,9 @@ final class StatusScrollOverlay extends LinearLayout {
     }
 
     private void hideStatusBarPeers(ViewGroup parent) {
-        if (clockView != null && clockView.getVisibility() != View.GONE) {
+        // 时钟由 suppressClock/restoreClock 单独管理，不能进 hiddenPeers：
+        // 否则恢复时会把已经被我们置成 GONE 的可见性再写回去，时钟永久消失。
+        if (false && clockView != null && clockView.getVisibility() != View.GONE) {
             hiddenPeers.add(clockView);
             hiddenPeerVisibility.add(clockView.getVisibility());
             animatePeerOut(clockView);
@@ -351,6 +353,7 @@ final class StatusScrollOverlay extends LinearLayout {
     private void restorePeers() {
         for (int i = 0; i < hiddenPeers.size(); i++) {
             View view = hiddenPeers.get(i);
+            if (view == clockView) continue;
             int visibility = hiddenPeerVisibility.get(i);
             view.animate().cancel();
             view.setVisibility(visibility == View.INVISIBLE ? View.INVISIBLE :
@@ -559,6 +562,21 @@ final class StatusScrollOverlay extends LinearLayout {
         return null;
     }
 
+    /** 兜底：ticker 收起后若时钟仍被隐藏（状态栏重建竞态），强制恢复。 */
+    private void ensureClockVisible() {
+        if (clockView == null) return;
+        handler.postDelayed(() -> {
+            if (hasText || clockView == null) return;
+            if (clockOriginalVisibility == View.GONE) return;
+            if (clockView.getVisibility() != View.VISIBLE) {
+                clockView.setVisibility(View.VISIBLE);
+                clockView.setAlpha(1f);
+                clockView.setTranslationY(0f);
+            }
+            clockSuppressed = false;
+        }, 350L);
+    }
+
     private void restoreClock() {
         if (!clockSuppressed || clockView == null) return;
         int visibility = clockOriginalVisibility == View.INVISIBLE ? View.INVISIBLE :
@@ -613,6 +631,8 @@ final class StatusScrollOverlay extends LinearLayout {
         displayRounds = Math.max(1, Math.min(5, rounds));
         completedRounds = 0;
         hideStatusBarPeers(host);
+        // 每次播放都要重新隐藏时钟：首次 attach 之后 placeAtClockPosition 不会再执行
+        suppressClock();
         setStatusIcon(icon);
         copyClockStyle();
         final String next = text == null ? "" : text;
@@ -704,6 +724,7 @@ final class StatusScrollOverlay extends LinearLayout {
         completedRounds = 0;
         restorePeers();
         restoreClock();
+        ensureClockVisible();
         ticker.animate().cancel();
         animate().cancel();
         setAlpha(0f);

@@ -46,6 +46,16 @@ public final class BubbleSettingsActivity extends Activity {
     private MaterialPalette palette;
     private BubbleConfig config;
     private LinearLayout content;
+    private android.widget.ScrollView contentScroll;
+    private static final int PAGE_HOME = 0;
+    private static final int PAGE_SWITCH = 1;
+    private static final int PAGE_APPEARANCE = 2;
+    private static final int PAGE_CONTENT = 3;
+    private static final int PAGE_BUBBLE = 4;
+    private static final int PAGE_RULES = 5;
+    private static final int PAGE_HELP = 6;
+    private static final int PAGE_SUGGESTION = 7;
+    private int currentPage = PAGE_HOME;
     private TextView whitelistSummary;
     private TextView blacklistSummary;
     private TextView statusScrollWhitelistSummary;
@@ -124,6 +134,15 @@ public final class BubbleSettingsActivity extends Activity {
     }
 
     @Override
+    public void onBackPressed() {
+        if (currentPage != PAGE_HOME) {
+            showHome();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         boolean wasDark = palette.dark;
@@ -144,42 +163,218 @@ public final class BubbleSettingsActivity extends Activity {
     }
 
     private View buildPage() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setBackgroundColor(palette.surfaceContainer);
-        scroll.setClipChildren(false);
-        scroll.setClipToPadding(false);
-        scroll.setVerticalScrollBarEnabled(false);
+        contentScroll = new ScrollView(this);
+        contentScroll.setFillViewport(true);
+        contentScroll.setBackgroundColor(palette.surfaceContainer);
+        contentScroll.setClipChildren(false);
+        contentScroll.setClipToPadding(false);
+        contentScroll.setVerticalScrollBarEnabled(false);
 
         content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setClipChildren(false);
         content.setClipToPadding(false);
         content.setPadding(dp(16), dp(32), dp(16), dp(40));
-        scroll.addView(content, new ScrollView.LayoutParams(
+        contentScroll.addView(content, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        showHome();
+        return contentScroll;
+    }
+
+    private void resetContent() {
+        if (content == null) return;
+        content.animate().cancel();
+        content.removeAllViews();
+        if (contentScroll != null) contentScroll.scrollTo(0, 0);
+        entranceIndex = 0;
+    }
+
+    /** 页面切换的统一动效：淡入 + 轻微放大，180ms（参照 Installer 的 fade+scale）。 */
+    private void playPageTransition() {
+        if (content == null) return;
+        content.setAlpha(0f);
+        content.setScaleX(0.97f);
+        content.setScaleY(0.97f);
+        content.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(180L)
+                .setInterpolator(new DecelerateInterpolator(1.4f))
+                .start();
+    }
+
+    private void showHome() {
+        currentPage = PAGE_HOME;
+        resetContent();
         addHeader();
-        addSectionLabel("通用");
         addMasterCard();
-        addSectionLabel("应用规则");
-        addApplicationRulesCard();
-        addSectionLabel("即时建议");
-        addImmediateSuggestionsCard();
-        addSectionLabel("通知内容");
-        addContentPreviewCard();
-        addSectionLabel("气泡外观");
-        addAppearanceCard();
-        addSectionLabel("显示位置");
-        addPlacementCard();
-        addSectionLabel("显示时长");
-        addTimeoutCard();
-        addSectionLabel("动画与屏幕");
-        addAnimationCard();
-        addSectionLabel("诊断");
-        addDiagnosticsCard();
-        addInfoPanel();
-        return scroll;
+        addHomeMenu();
+        playPageTransition();
+    }
+
+    private void showPage(int page) {
+        currentPage = page;
+        resetContent();
+        addDetailHeader(pageTitle(page));
+        switch (page) {
+            case PAGE_SWITCH:
+                addMasterCard();
+                break;
+            case PAGE_SUGGESTION:
+                addImmediateSuggestionsCard();
+                break;
+            case PAGE_APPEARANCE:
+                addAppearanceCard();
+                break;
+            case PAGE_CONTENT:
+                addContentPreviewCard();
+                break;
+            case PAGE_BUBBLE:
+                addPlacementCard();
+                addSectionLabel("显示时长");
+                addTimeoutCard();
+                addSectionLabel("动画与屏幕");
+                addAnimationCard();
+                break;
+            case PAGE_RULES:
+                addApplicationRulesCard();
+                break;
+            case PAGE_HELP:
+                addIntegrationCard();
+                addDiagnosticsCard();
+                addInfoPanel();
+                break;
+            default:
+                break;
+        }
+        playPageTransition();
+    }
+
+    private String pageTitle(int page) {
+        switch (page) {
+            case PAGE_SWITCH: return "开关";
+            case PAGE_SUGGESTION: return "即时建议";
+            case PAGE_APPEARANCE: return "外观";
+            case PAGE_CONTENT: return "内容";
+            case PAGE_BUBBLE: return "气泡";
+            case PAGE_RULES: return "规则";
+            case PAGE_HELP: return "帮助";
+            default: return "气泡通知";
+        }
+    }
+
+    private String pageSubtitle(int page) {
+        switch (page) {
+            case PAGE_SWITCH: return "总开关";
+            case PAGE_SUGGESTION: return "按场景给出的快捷气泡";
+            case PAGE_APPEARANCE: return "大小、图标与角标";
+            case PAGE_CONTENT: return "内容浮层的显示方式";
+            case PAGE_BUBBLE: return "位置、时长与动画";
+            case PAGE_RULES: return "白名单与黑名单";
+            case PAGE_HELP: return "诊断与关于";
+            default: return "";
+        }
+    }
+
+    private void addDetailHeader(String title) {
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(2), dp(20), dp(8), dp(12));
+
+        android.widget.ImageButton back = new android.widget.ImageButton(this);
+        back.setImageDrawable(BubbleIcons.create(BubbleIcons.BACK, palette.onSurface, dp(22)));
+        back.setBackground(null);
+        back.setPadding(dp(6), dp(6), dp(6), dp(6));
+        back.setOnClickListener(v -> showHome());
+        header.addView(back, new LinearLayout.LayoutParams(dp(40), dp(40)));
+
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        TextView titleView = text(title, 22, palette.onSurface, true);
+        titles.addView(titleView);
+        String subtitle = pageSubtitle(currentPage);
+        if (!subtitle.isEmpty()) {
+            TextView sub = text(subtitle, 13, palette.onSurfaceVariant, false);
+            sub.setPadding(0, dp(2), 0, 0);
+            titles.addView(sub);
+        }
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        titleParams.leftMargin = dp(8);
+        header.addView(titles, titleParams);
+        content.addView(header);
+    }
+
+    private void addHomeMenu() {
+        LinearLayout menu = card();
+        int[] entries = {PAGE_APPEARANCE, PAGE_CONTENT, PAGE_BUBBLE,
+                PAGE_SUGGESTION, PAGE_RULES, PAGE_HELP};
+        int[] icons = {BubbleIcons.APPEARANCE, BubbleIcons.CONTENT,
+                BubbleIcons.BUBBLE, BubbleIcons.SUGGEST, BubbleIcons.RULES, BubbleIcons.HELP};
+        for (int i = 0; i < entries.length; i++) {
+            menu.addView(menuRow(entries[i], icons[i]));
+        }
+        LinearLayout.LayoutParams menuParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        menuParams.bottomMargin = dp(12);
+        content.addView(menu, menuParams);
+    }
+
+    private View menuRow(int page, int iconId) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(14), dp(12), dp(10), dp(12));
+        row.setBackground(pressable());
+
+        android.widget.ImageView icon = new android.widget.ImageView(this);
+        icon.setImageDrawable(BubbleIcons.create(iconId, palette.primary, dp(22)));
+        row.addView(icon, new LinearLayout.LayoutParams(dp(26), dp(26)));
+
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        TextView title = text(pageTitle(page), 16, palette.onSurface, false);
+        TextView subtitle = text(pageSubtitle(page), 12, palette.onSurfaceVariant, false);
+        labels.addView(title);
+        labels.addView(subtitle);
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        labelParams.leftMargin = dp(12);
+        row.addView(labels, labelParams);
+
+        android.widget.ImageView chevron = new android.widget.ImageView(this);
+        chevron.setImageDrawable(BubbleIcons.create(BubbleIcons.CHEVRON,
+                palette.onSurfaceVariant, dp(18)));
+        row.addView(chevron, new LinearLayout.LayoutParams(dp(22), dp(22)));
+
+        row.setOnClickListener(v -> showPage(page));
+        return row;
+    }
+
+    private View menuDivider() {
+        View divider = new View(this);
+        divider.setBackgroundColor(withAlpha(palette.outlineVariant, 120));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(1)));
+        params.leftMargin = dp(52);
+        divider.setLayoutParams(params);
+        return divider;
+    }
+
+    private static int withAlpha(int color, int alpha) {
+        return android.graphics.Color.argb(Math.max(0, Math.min(255, alpha)),
+                android.graphics.Color.red(color), android.graphics.Color.green(color),
+                android.graphics.Color.blue(color));
+    }
+
+    private android.graphics.drawable.Drawable pressable() {
+        return new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(withAlpha(palette.primary, 40)),
+                new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT),
+                null);
     }
 
     private void addHeader() {
@@ -352,15 +547,41 @@ public final class BubbleSettingsActivity extends Activity {
         childRows.add(addImmediateSwitchRow(card, "关闭手电筒",
                 "离开相机后手电筒持续开启 5 秒时建议关闭",
                 config.isFlashlightSuggestionEnabled(), config::setFlashlightSuggestionEnabled));
+        childRows.add(addImmediateSwitchRow(card, "切换为悬浮小窗",
+                "等待迁移聊天记录等长任务时，建议改用悬浮小窗",
+                config.isFloatWindowSuggestionEnabled(), config::setFloatWindowSuggestionEnabled));
         childRows.add(addImmediateSwitchRow(card, "打开音乐应用",
                 "连接耳机且没有播放音频时建议音乐应用",
                 config.isMusicSuggestionEnabled(), config::setMusicSuggestionEnabled));
         childRows.add(addImmediateSwitchRow(card, "打开新应用",
                 "首次安装带桌面入口的应用后建议打开",
                 config.isAppInstallSuggestionEnabled(), config::setAppInstallSuggestionEnabled));
+        childRows.add(addImmediateSwitchRow(card, "打开原应用",
+                "在浏览器复制网页链接时，建议在原应用内打开",
+                config.isOriginAppSuggestionEnabled(), config::setOriginAppSuggestionEnabled));
         childRows.add(addImmediateSwitchRow(card, "识别剪贴板内容",
-                "仅在本机识别应用链接、购物链接、快递单号、电话号码和地址，默认关闭",
+                "仅在本机识别链接、口令、快递单号、电话和地址，默认关闭",
                 config.isClipboardSuggestionEnabled(), config::setClipboardSuggestionEnabled));
+        childRows.add(addImmediateSwitchRow(card, "打开网址",
+                "复制网址时优先用对应的已安装应用，其次用浏览器",
+                config.isClipboardKindEnabled(ClipboardClassifier.KIND_LINK),
+                value -> config.setClipboardKindEnabled(ClipboardClassifier.KIND_LINK, value)));
+        childRows.add(addImmediateSwitchRow(card, "打开应用链接",
+                "复制应用内分享链接时，建议打开对应应用",
+                config.isClipboardKindEnabled(ClipboardClassifier.KIND_APP_LINK),
+                value -> config.setClipboardKindEnabled(ClipboardClassifier.KIND_APP_LINK, value)));
+        childRows.add(addImmediateSwitchRow(card, "打开口令",
+                "复制淘口令、抖音口令、地图分享等文本时，建议用对应应用打开",
+                config.isClipboardKindEnabled(ClipboardClassifier.KIND_SHARE_CODE),
+                value -> config.setClipboardKindEnabled(ClipboardClassifier.KIND_SHARE_CODE, value)));
+        childRows.add(addImmediateSwitchRow(card, "拨打电话",
+                "复制电话号码时，建议拨打电话",
+                config.isClipboardKindEnabled(ClipboardClassifier.KIND_PHONE),
+                value -> config.setClipboardKindEnabled(ClipboardClassifier.KIND_PHONE, value)));
+        childRows.add(addImmediateSwitchRow(card, "智能创建日程提醒",
+                "复制含完整日期和时间的事项时，建议在日历中创建日程",
+                config.isClipboardKindEnabled(ClipboardClassifier.KIND_SCHEDULE),
+                value -> config.setClipboardKindEnabled(ClipboardClassifier.KIND_SCHEDULE, value)));
         childRows.add(addImmediateSwitchRow(card, "临时通知不贴边",
                 "建议气泡停在设定位置，不吸附、不半隐藏在屏幕边缘",
                 config.isSuggestionNoEdgeEnabled(), config::setSuggestionNoEdgeEnabled));
@@ -371,6 +592,48 @@ public final class BubbleSettingsActivity extends Activity {
             child.setAlpha(enabled ? 1f : 0.45f);
         }
         content.addView(card);
+    }
+
+    /**
+     * 一行建议：左侧彩色圆形图标，中间标题 + 说明，右侧方形勾选。
+     * setter 为 null 表示该建议暂未实现，置灰不可点。
+     */
+    private View suggestionRow(LinearLayout card, int color, int glyph,
+                               String title, String subtitle,
+                               boolean checked, java.util.function.Consumer<Boolean> setter) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(4), dp(10), dp(4), dp(10));
+
+        android.widget.FrameLayout badge = new android.widget.FrameLayout(this);
+        badge.setBackground(rounded(color, 26));
+        android.widget.ImageView icon = new android.widget.ImageView(this);
+        icon.setImageDrawable(BubbleIcons.create(glyph, 0xFFFFFFFF, dp(20)));
+        android.widget.FrameLayout.LayoutParams iconParams =
+                new android.widget.FrameLayout.LayoutParams(dp(20), dp(20));
+        iconParams.gravity = Gravity.CENTER;
+        badge.addView(icon, iconParams);
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(dp(44), dp(44));
+        row.addView(badge, badgeParams);
+
+        LinearLayout labels = labels(title, subtitle);
+        LinearLayout.LayoutParams labelParams =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        labelParams.leftMargin = dp(14);
+        row.addView(labels, labelParams);
+
+        final MaterialSwitch[] holder = new MaterialSwitch[1];
+        MaterialSwitch toggle = makeSwitch(checked, (view, value) -> {
+            if (setter != null) setter.accept(value);
+            notifyBubbleTimeoutChanged();
+        });
+        toggle.setEnabled(setter != null);
+        holder[0] = toggle;
+        row.addView(toggle);
+        if (setter == null) row.setAlpha(0.45f);
+        card.addView(row);
+        return row;
     }
 
     private View addImmediateSwitchRow(LinearLayout card, String title, String subtitle,
@@ -841,6 +1104,22 @@ public final class BubbleSettingsActivity extends Activity {
         content.addView(card);
     }
 
+    /** 系统集成：是否在系统设置里显示本模块入口。 */
+    private void addIntegrationCard() {
+        LinearLayout card = card();
+        LinearLayout row = horizontalRow();
+        row.addView(labels("在系统设置中显示入口",
+                "把本模块加入「设置 › 通知与控制中心」，样式跟随系统设置"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(makeSwitch(config.isSettingsEntryEnabled(),
+                (view, checked) -> {
+                    config.setSettingsEntryEnabled(checked);
+                    notifyBubbleTimeoutChanged();
+                }));
+        card.addView(row);
+        content.addView(card);
+    }
+
     private void addDiagnosticsCard() {
         LinearLayout card = card();
         TextView exportSummary = text(
@@ -1163,14 +1442,15 @@ public final class BubbleSettingsActivity extends Activity {
 
     /** 入场动画：卡片轻微上浮淡入，制造 MD3 层次感。 */
     private void playEntrance(View card) {
+        int index = entranceIndex++;
         card.setAlpha(0f);
-        card.setTranslationY(dp(14));
+        card.setTranslationY(dp(8));
         card.animate()
                 .alpha(1f)
                 .translationY(0f)
-                .setDuration(320L)
-                .setStartDelay(40L * entranceIndex++)
-                .setInterpolator(new DecelerateInterpolator(1.2f))
+                .setDuration(160L)
+                .setStartDelay(Math.min(60L, index * 16L))
+                .setInterpolator(new DecelerateInterpolator(1.4f))
                 .start();
     }
 

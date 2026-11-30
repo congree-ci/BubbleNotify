@@ -81,8 +81,8 @@ public final class NotificationPreviewView extends LinearLayout {
 
     private final Runnable timeoutAction = this::dismiss;
 
-    public NotificationPreviewView(Context context, Drawable icon, String appName,
-                                   String title, String body, int alphaPercent,
+    public NotificationPreviewView(Context context, Drawable icon, Drawable paletteIcon,
+                                   String appName, String title, String body, int alphaPercent,
                                    boolean autoWidth, int configuredWidthDp,
                                    int overlayAlphaPercent) {
         super(context);
@@ -92,7 +92,10 @@ public final class NotificationPreviewView extends LinearLayout {
         darkMode = (getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-        MaterialPalette palette = MaterialPalette.resolve(context);
+        MaterialPalette iconPalette = MaterialPalette.fromIcon(
+                paletteIcon != null ? paletteIcon : icon, darkMode);
+        MaterialPalette palette = iconPalette != null
+                ? iconPalette : MaterialPalette.resolve(context);
         overlayBaseColor = palette.surfaceContainerHigh;
         horizontalPadding = dp(10);
         iconSlotWidth = icon == null ? 0 : dp(44);
@@ -106,31 +109,15 @@ public final class NotificationPreviewView extends LinearLayout {
         this.finalAlpha = clamp(alphaPercent, 35, 100) / 100f;
         panelDrawable = panelBackground();
         setBackground(panelDrawable);
-        highlightPaint.setColor(darkMode ? Color.argb(34, 255, 255, 255)
-                : Color.argb(62, 255, 255, 255));
+        highlightPaint.setColor(darkMode ? Color.argb(30, 255, 255, 255)
+                : Color.argb(58, 255, 255, 255));
         glassEdgePaint.setStyle(Paint.Style.STROKE);
         glassEdgePaint.setStrokeWidth(dp(1.05f));
-        glassEdgePaint.setColor(darkMode ? Color.argb(86, 205, 231, 242)
-                : Color.argb(108, 255, 255, 255));
-        particlePaint.setColor(darkMode ? Color.argb(168, 153, 216, 242)
-                : Color.argb(182, 230, 248, 255));
+        glassEdgePaint.setColor(withAlpha(palette.primary, darkMode ? 96 : 116));
+        particlePaint.setColor(withAlpha(palette.primary, darkMode ? 168 : 182));
 
-        if (icon != null) {
-            iconView = new ImageView(context);
-            Drawable previewDrawable = icon;
-            try {
-                if (icon.getConstantState() != null) {
-                    previewDrawable = icon.getConstantState().newDrawable().mutate();
-                }
-            } catch (Throwable ignored) { }
-            previewDrawable.setAlpha(255);
-            iconView.setImageDrawable(previewDrawable);
-            iconView.setAlpha(1f);
-            iconView.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            LayoutParams iconParams = new LayoutParams(dp(34), dp(34));
-            iconParams.rightMargin = dp(10);
-            addView(iconView, iconParams);
-        }
+        // 浮层不显示通知图标（按需求去掉），仅用应用图标取色。
+        iconSlotWidth = 0;
 
         LinearLayout textColumn = new LinearLayout(context);
         textColumn.setOrientation(VERTICAL);
@@ -805,4 +792,9 @@ public final class NotificationPreviewView extends LinearLayout {
     private int dp(float value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
+    private static int withAlpha(int color, int alpha) {
+        return Color.argb(Math.max(0, Math.min(255, alpha)),
+                Color.red(color), Color.green(color), Color.blue(color));
+    }
+
 }

@@ -97,6 +97,8 @@ public final class BubbleNotificationHook extends XposedModule {
     /** Key of the keep-awake offer inside the bubble queue. */
     private static final String KEEP_AWAKE_SUGGESTION_ID = "keep_awake";
     private static final String KEEP_AWAKE_CHANNEL_ID = "bubble_keep_awake_important";
+    /** 新的状态渠道 id：旧渠道可能被系统记成 LOW（不显示状态栏图标），换新 id 才能按 DEFAULT 重建。 */
+    private static final String KEEP_AWAKE_STATE_CHANNEL_ID = "bubble_keep_awake_state_v2";
     private static final int KEEP_AWAKE_NOTIFICATION_ID = 0x4241574b;
     private static final long DUPLICATE_WINDOW_MS = 1200L;
     /**
@@ -122,6 +124,12 @@ public final class BubbleNotificationHook extends XposedModule {
     private final Map<String, StatusBarNotification> immediateSuggestionTickers = new HashMap<>();
     /** Deduplicates the initial and post batches emitted by the Live Alert provider. */
     private final Map<String, Long> recentNativeLiveAlertNotifications = new HashMap<>();
+    /** 由原生流体云 live alert 转来的通知 key，点击时走形变而不是开小窗。 */
+    private final java.util.Set<String> floatSuggestionScheduled = new java.util.HashSet<>();
+    private final java.util.Set<String> nativeFluidCloudKeys = new java.util.HashSet<>();
+    /** 这些 key 对应的原始 StatusBarNotification，形变时要交给原生卡片。 */
+    private final Map<String, android.service.notification.StatusBarNotification> nativeFluidCloudSbn
+            = new HashMap<>();
     private final ArrayDeque<QueuedNotification> notificationQueue = new ArrayDeque<>();
     private boolean statusCloudCollapsed;
     private int lastStatusScrollMode = -1;
@@ -164,6 +172,7 @@ public final class BubbleNotificationHook extends XposedModule {
     };
     private StatusScrollOverlay statusScrollOverlay;
     private FluidCloudNotificationOverlay fluidCloudNotificationOverlay;
+    private DismissTargetOverlay dismissTargetOverlay;
     private QueuedNotification activeTickerNotification;
     private ViewGroup statusBarRoot;
     private int pendingTickerAttachAttempts;
@@ -220,8 +229,10 @@ public final class BubbleNotificationHook extends XposedModule {
     private boolean providerFailureLogged;
     private volatile boolean systemServerScreenDim;
     private volatile long lastSystemServerDimBroadcastAt;
+    private Method powerGroupDefaultMethod;
+    private Method powerGroupDimMethod;
     private Method powerGroupPolicyMethod;
-    private Method powerGroupIdMethod;
+    private int lastPowerGroupPolicy = -1;
     private View awakeGuardView;
     private PowerManager.WakeLock awakeWakeLock;
     private ComponentName awakeAnchor;
@@ -358,6 +369,7 @@ public final class BubbleNotificationHook extends XposedModule {
                     mainHandler.postDelayed(
                             () -> rescanActiveNotifications(systemUiNotificationListener), 500L);
                 });
+                lastPowerGroupPolicy = -1;
             } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
                 mainHandler.post(() -> {
                     resumeBubblesAfterScreenOn();
@@ -447,6 +459,11 @@ public final class BubbleNotificationHook extends XposedModule {
         if (!param.isFirstPackage()) {
             return;
         }
+        // 系统设置：在「通知与控制中心」页注入模块入口
+        if ("com.android.settings".equals(param.getPackageName())) {
+            installSettingsEntry(param.getClassLoader());
+            return;
+        }
         if (bootstrapInstalled || !isSystemUiPackage(param.getPackageName())) return;
 
         try {
@@ -468,6 +485,71 @@ public final class BubbleNotificationHook extends XposedModule {
     }
 
     @SuppressLint("PrivateApi")
+    /** 在系统设置「通知与控制中心」页注入本模块入口，外观跟随系统设置。 */
+    private void installSettingsEntry(ClassLoader loader) {
+        try {
+            Class<?> fragmentClass = Class.forName(
+                    "androidx.preference.PreferenceFragmentCompat", false, loader);
+            Method onResume = fragmentClass.getDeclaredMethod("onResume");
+            onResume.setAccessible(true);
+            hook(onResume).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        try {
+                            injectSettingsPreference(chain.getThisObject(), loader);
+                        } catch (Throwable ignored) {
+                        }
+                        return result;
+                    });
+            moduleLog(Log.INFO, "settings entry hook installed");
+        } catch (Throwable error) {
+            moduleLog(Log.WARN, "settings entry hook unavailable", error);
+        }
+    }
+
+    private void injectSettingsPreference(Object fragment, ClassLoader loader) throws Throwable {
+        Object activity = fragment.getClass().getMethod("getActivity").invoke(fragment);
+        if (activity == null) return;
+        String activityName = activity.getClass().getName();
+        if (!activityName.contains("NotificationAndStatusBar")) return;
+        Object screen = fragment.getClass().getMethod("getPreferenceScreen").invoke(fragment);
+        if (screen == null) return;
+        Class<?> screenClass = screen.getClass();
+        Method findPreference = null;
+        for (Method method : screenClass.getMethods()) {
+            if ("findPreference".equals(method.getName()) && method.getParameterCount() == 1) {
+                findPreference = method;
+                break;
+            }
+        }
+        boolean enabled = config == null || config.isSettingsEntryEnabled();
+        Object existing = findPreference == null ? null
+                : findPreference.invoke(screen, "bubble_notify_entry");
+        if (!enabled) {
+            if (existing != null) {
+                screenClass.getMethod("removePreference", Class.forName(
+                        "androidx.preference.Preference", false, loader))
+                        .invoke(screen, existing);
+            }
+            return;
+        }
+        if (existing != null) return;
+        Class<?> preferenceClass = Class.forName("androidx.preference.Preference", false, loader);
+        Object preference = preferenceClass
+                .getConstructor(android.content.Context.class)
+                .newInstance(activity);
+        preferenceClass.getMethod("setKey", String.class).invoke(preference, "bubble_notify_entry");
+        preferenceClass.getMethod("setTitle", CharSequence.class)
+                .invoke(preference, "气泡通知");
+        preferenceClass.getMethod("setSummary", CharSequence.class)
+                .invoke(preference, "通知气泡、流体云与即时建议");
+        Intent intent = new Intent().setClassName(MODULE_PACKAGE,
+                "io.github.freeform.bubble.BubbleSettingsActivity");
+        preferenceClass.getMethod("setIntent", Intent.class).invoke(preference, intent);
+        screenClass.getMethod("addPreference", preferenceClass).invoke(screen, preference);
+        moduleLog(Log.INFO, "settings entry injected into NotificationAndStatusBar");
+    }
+
     private void installApplicationBootstrap(ClassLoader loader) throws ReflectiveOperationException {
         Class<?> applicationClass = null;
         ReflectiveOperationException lastError = null;
@@ -515,6 +597,10 @@ public final class BubbleNotificationHook extends XposedModule {
         try {
             systemUiContext = application.getApplicationContext();
             runtimeLogContext = systemUiContext;
+            try {
+                PreSleepKeepAwake.onSystemUiContextReady(systemUiContext);
+            } catch (Throwable ignored) {
+            }
             systemUiClassLoader = loader;
             if (isSystemUiPackage(systemUiContext.getPackageName())) {
                 systemUiPackageName = systemUiContext.getPackageName();
@@ -1076,7 +1162,7 @@ public final class BubbleNotificationHook extends XposedModule {
             int powerGroupHooks = installPowerGroupDimTransitionHooks(loader);
             Class<?> serviceClass = findFrameworkClass(
                     "com.android.server.power.PowerManagerService", loader);
-            int touchHooks = installDimTouchActivityHooks(serviceClass);
+            int touchHooks = 0; // 改为监听 PowerGroup 策略从 DIM 恢复，避免锁内高频钩子
             int summaryHooks = 0;
             // PowerGroup is the cheapest and most precise source on ColorOS 17. Retain the
             // older summary hook only when that class is unavailable on another build.
@@ -1113,12 +1199,17 @@ public final class BubbleNotificationHook extends XposedModule {
         try {
             Class<?> groupClass = findFrameworkClass(
                     "com.android.server.power.PowerGroup", loader);
+            // ColorOS 17 的实际 API：isDefaultOrAdjacentGroup() 与 isPolicyDimLocked()
+            // ColorOS 17：getPolicyLocked() 是包级方法，2 = DIMMED，3 = BRIGHT
+            Method isDefault = groupClass.getDeclaredMethod("isDefaultOrAdjacentGroup");
+            Method isDim = groupClass.getDeclaredMethod("isPolicyDimLocked");
             Method getPolicy = groupClass.getDeclaredMethod("getPolicyLocked");
-            Method getGroupId = groupClass.getDeclaredMethod("getGroupId");
+            isDefault.setAccessible(true);
+            isDim.setAccessible(true);
             getPolicy.setAccessible(true);
-            getGroupId.setAccessible(true);
+            powerGroupDefaultMethod = isDefault;
+            powerGroupDimMethod = isDim;
             powerGroupPolicyMethod = getPolicy;
-            powerGroupIdMethod = getGroupId;
             int hookCount = 0;
             for (Method method : groupClass.getDeclaredMethods()) {
                 if (!"updateLocked".equals(method.getName())) continue;
@@ -1127,10 +1218,16 @@ public final class BubbleNotificationHook extends XposedModule {
                     Object group = chain.getThisObject();
                     Object result = chain.proceed();
                     try {
-                        int currentPolicy = ((Number) getPolicy.invoke(group)).intValue();
-                        int groupId = ((Number) getGroupId.invoke(group)).intValue();
-                        if (groupId == 0) {
-                            systemServerScreenDim = currentPolicy == 2;
+                        if ((Boolean) isDefault.invoke(group)) {
+                            int policy = ((Number) getPolicy.invoke(group)).intValue();
+                            boolean isDimPolicy = (Boolean) isDim.invoke(group);
+                            if (lastPowerGroupPolicy == 2 && policy != 2) {
+                                // 半暗中被触摸点亮：投递到主线程再发广播，锁内不做 binder
+                                final Object service = chain.getThisObject();
+                                mainHandler.post(() -> sendDimTouchBroadcast(service));
+                            }
+                            lastPowerGroupPolicy = policy;
+                            systemServerScreenDim = isDimPolicy;
                         }
                     } catch (Throwable error) {
                         moduleLog(Log.DEBUG, "unable to read PowerGroup policy after update", error);
@@ -1170,7 +1267,11 @@ public final class BubbleNotificationHook extends XposedModule {
                         && systemServerScreenDim
                         && isDefaultGroupDim(group);
                 Object result = chain.proceed();
-                if (dimTouch) sendDimTouchBroadcast(chain.getThisObject());
+                if (dimTouch) {
+                    // 这里仍处于 PowerManagerService 锁内，绝不能做 binder 调用。
+                    final Object service = chain.getThisObject();
+                    mainHandler.post(() -> sendDimTouchBroadcast(service));
+                }
                 return result;
             });
             hookCount++;
@@ -1184,11 +1285,13 @@ public final class BubbleNotificationHook extends XposedModule {
     private boolean isDefaultGroupDim(Object group) {
         if (group == null) return systemServerScreenDim;
         try {
-            Method getGroupId = powerGroupIdMethod;
-            Method getPolicy = powerGroupPolicyMethod;
-            if (getGroupId == null || getPolicy == null) return systemServerScreenDim;
-            return ((Number) getGroupId.invoke(group)).intValue() == 0
-                    && ((Number) getPolicy.invoke(group)).intValue() == 2;
+            // ColorOS 17 的 PowerGroup 没有 getId/getPolicy，实际提供的是
+            // isDefaultOrAdjacentGroup() 与 isPolicyDimLocked()。
+            Method isDefault = powerGroupDefaultMethod;
+            Method isDim = powerGroupDimMethod;
+            if (isDefault == null || isDim == null) return systemServerScreenDim;
+            return ((Boolean) isDefault.invoke(group))
+                    && ((Boolean) isDim.invoke(group));
         } catch (Throwable error) {
             moduleLog(Log.DEBUG, "unable to inspect PowerGroup for dim touch", error);
             return systemServerScreenDim;
@@ -1349,6 +1452,16 @@ public final class BubbleNotificationHook extends XposedModule {
     private void sendDimTouchBroadcast(Object powerManagerService) {
         try {
             Context context = resolveSystemContext(powerManagerService);
+            if (context == null) {
+                // PowerGroup 没有持有 PowerManagerService；在 system_server 里直接取系统 Context
+                try {
+                    Class<?> threadClass = Class.forName("android.app.ActivityThread");
+                    Object thread = threadClass.getDeclaredMethod("currentActivityThread").invoke(null);
+                    Object value = threadClass.getDeclaredMethod("getSystemContext").invoke(thread);
+                    if (value instanceof Context) context = (Context) value;
+                } catch (Throwable ignored) {
+                }
+            }
             if (context == null) {
                 moduleLog(Log.WARN, "unable to resolve system context for dim-screen touch");
                 return;
@@ -1600,6 +1713,7 @@ public final class BubbleNotificationHook extends XposedModule {
      * SystemUI provider that forwards the actual native Live Alert batches instead.
      */
     private int hookNativeFluidCloudPipeline(ClassLoader loader) {
+        if (hookLiveAlertFilter(loader) > 0) return 1;
         String[] providerNames = {
                 "com.oplus.systemui.statusbar.seeding.SeedlingCardProvider",
                 // Fallbacks for builds where the provider is exposed directly from the
@@ -1645,6 +1759,68 @@ public final class BubbleNotificationHook extends XposedModule {
         }
         moduleLog(Log.WARN, "no native Live Alert provider hook found; using notification listener fallback");
         return 0;
+    }
+
+    /**
+     * ColorOS 17 的 live alert 候选都会经过 OplusLiveAlertFilters#filterEntry(NotificationEntry)，
+     * 返回 0 表示放行。这个点比 provider 的 call 稳定，直接拿 SBN 交给气泡管线。
+     */
+    private int hookLiveAlertFilter(ClassLoader loader) {
+        try {
+            Class<?> entryClass = Class.forName(
+                    "com.android.systemui.statusbar.notification.collection.NotificationEntry",
+                    false, loader);
+            Class<?> filtersClass = Class.forName(
+                    "com.oplus.systemui.statusbar.notification.livealert.data.repository.OplusLiveAlertFilters",
+                    false, loader);
+            Method filterEntry = filtersClass.getDeclaredMethod("filterEntry", entryClass);
+            filterEntry.setAccessible(true);
+            hook(filterEntry).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        if (result instanceof Integer && (Integer) result == 0
+                                && isIncludeFluidCloudNow()) {
+                            try {
+                                Object entry = chain.getArg(0);
+                                Method getSbn = entry.getClass().getMethod("getSbn");
+                                getSbn.setAccessible(true);
+                                Object sbn = getSbn.invoke(entry);
+                                if (sbn instanceof StatusBarNotification) {
+                                    StatusBarNotification typed = (StatusBarNotification) sbn;
+                                    boolean promoted = isPromotedOngoingReflect(
+                                            typed.getNotification());
+                                    boolean fluid = isFluidCloudNotification(
+                                            typed.getNotification(), typed.getPackageName());
+                                    if (promoted || fluid) {
+                                        moduleLog(Log.INFO, "live alert allowed: "
+                                                + typed.getPackageName() + " promoted=" + promoted);
+                                        mainHandler.postDelayed(() -> onNotificationPosted(
+                                                typed, true), 60L);
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        return result;
+                    });
+            moduleLog(Log.INFO, "native Live Alert filter hook installed: OplusLiveAlertFilters#filterEntry");
+            return 1;
+        } catch (Throwable error) {
+            moduleLog(Log.DEBUG, "Live Alert filter hook unavailable", error);
+            return 0;
+        }
+    }
+
+    /** API 36.1 才有 Notification#isPromotedOngoing，编译期用反射避免低版本 SDK 缺符号。 */
+    private static boolean isPromotedOngoingReflect(Notification notification) {
+        if (notification == null) return false;
+        try {
+            Method method = Notification.class.getMethod("isPromotedOngoing");
+            Object value = method.invoke(notification);
+            return value instanceof Boolean && (Boolean) value;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private boolean isBundleCallMethod(Method method) {
@@ -2139,6 +2315,11 @@ public final class BubbleNotificationHook extends XposedModule {
             if (isDuplicate(sbn.getKey())) return;
 
             NotificationPayload payload = buildPayload(sbn, notification);
+            scheduleFloatWindowSuggestion(sbn, notification, payload);
+            if (nativeFluidCloud && sbn.getKey() != null) {
+                nativeFluidCloudKeys.add(sbn.getKey());
+                nativeFluidCloudSbn.put(sbn.getKey(), sbn);
+            }
             showBubble(payload, notification.contentIntent, packageName, sbn.getKey(),
                     sbn.getUserId());
         } catch (Throwable error) {
@@ -2154,12 +2335,24 @@ public final class BubbleNotificationHook extends XposedModule {
         if (sbn == null) return;
         String key = sbn.getKey();
         if (TextUtils.isEmpty(key)) return;
+        nativeFluidCloudKeys.remove(key);
+        nativeFluidCloudSbn.remove(key);
         headsUpByKey.remove(key);
         nativeHeadsUpByKey.remove(key);
-        if (key.equals(tickingKey)) {
+        boolean sameTickerPackage = false;
+        if (tickingKey != null) {
+            int bar = tickingKey.indexOf('|');
+            String tickingPackage = bar > 0 ? tickingKey.substring(0, bar) : tickingKey;
+            sameTickerPackage = sbn.getPackageName() != null
+                    && sbn.getPackageName().equals(tickingPackage);
+        }
+        if (key.equals(tickingKey) || sameTickerPackage) {
+            // 正在滚动的那条通知被清除：立刻停止滚动并恢复时钟/图标
             tickingKey = null;
             activeTickerNotification = null;
             if (statusScrollOverlay != null) statusScrollOverlay.removeImmediately();
+            if (fluidCloudNotificationOverlay != null) fluidCloudNotificationOverlay.removeImmediately();
+            moduleLog(Log.INFO, "ticker stopped because its notification was removed");
         }
         if (fluidCloudNotificationOverlay != null) {
             fluidCloudNotificationOverlay.removeIfSource(sbn);
@@ -2327,7 +2520,104 @@ public final class BubbleNotificationHook extends XposedModule {
         }
     }
 
+    /** 点击流体云来源的气泡：连续形变到状态栏胶囊位置，同时把原生卡片推上去。 */
+    /** 长任务进度通知持续一段时间后，建议改用悬浮小窗。 */
+    /** 当前前台是否为浏览器。 */
+    private boolean isBrowserForeground() {
+        try {
+            if (!isForegroundVisible()) return false;
+            String pkg = getForegroundPackage();
+            if (pkg == null) return false;
+            return pkg.contains("browser") || pkg.contains("chrome") || pkg.contains("firefox")
+                    || pkg.contains("edge") || pkg.contains("webkit") || pkg.contains("quark")
+                    || pkg.contains("ucmobile") || pkg.contains("microsoft.emmx");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void scheduleFloatWindowSuggestion(StatusBarNotification sbn, Notification notification,
+                                               NotificationPayload payload) {
+        if (config == null || !config.isFloatWindowSuggestionEnabled() || notification == null) return;
+        android.os.Bundle extras = notification.extras;
+        if (extras == null) return;
+        int max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0);
+        int progress = extras.getInt(Notification.EXTRA_PROGRESS, -1);
+        if (max <= 0 || progress < 0) return;
+        if ((notification.flags & Notification.FLAG_ONGOING_EVENT) == 0) return;
+        final String pkg = sbn.getPackageName();
+        if (pkg == null || SYSTEM_UI.equals(pkg)) return;
+        final String key = "float:" + pkg;
+        if (!floatSuggestionScheduled.add(key)) return;
+        final int userId = sbn.getUserId();
+        mainHandler.postDelayed(() -> {
+            floatSuggestionScheduled.remove(key);
+            if (config == null || !config.isFloatWindowSuggestionEnabled()) return;
+            if (screenSuspended || isDeviceLocked()) return;
+            enqueueImmediateSuggestion(new ImmediateSuggestionController.Suggestion(
+                    key, pkg,
+                    new MaterialSuggestionIcon(MaterialSuggestionIcon.FLOAT), null,
+                    "切换为悬浮小窗", "等待长任务完成时，建议改用悬浮小窗",
+                    () -> {
+                        try {
+                            launchPackageInFreeform(pkg, createFreeformLaunchOptions(), userId);
+                        } catch (Throwable error) {
+                            moduleLog(Log.WARN, "float window suggestion failed", error);
+                        }
+                    }, 20));
+            moduleLog(Log.INFO, "float-window suggestion queued for " + pkg);
+        }, 12_000L);
+    }
+
+    private void morphBubbleToFluidCloud(BubbleView bubble, QueuedNotification entry) {
+        if (bubble == null || entry == null) return;
+        try {
+            android.service.notification.StatusBarNotification source =
+                    entry.notificationKey == null ? null : nativeFluidCloudSbn.get(entry.notificationKey);
+            if (source == null) {
+                activateQueuedNotification(bubble, entry, true);
+                return;
+            }
+            android.graphics.Rect target = FluidCloudAnimationBridge.findFluidCloudBounds();
+            if (target == null) {
+                int width = systemUiContext.getResources().getDisplayMetrics().widthPixels;
+                float density = systemUiContext.getResources().getDisplayMetrics().density;
+                int cardWidth = Math.round(190 * density);
+                int cardHeight = Math.round(52 * density);
+                int top = Math.round(10 * density);
+                target = new android.graphics.Rect((width - cardWidth) / 2, top,
+                        (width + cardWidth) / 2, top + cardHeight);
+            }
+            boolean shown = fluidCloudNotificationOverlay == null
+                    || !fluidCloudNotificationOverlay.show(source, entry.payload.appName,
+                    entry.payload.title, entry.payload.body, readStatusScrollRounds());
+            if (!shown) {
+                moduleLog(Log.WARN, "morph: native fluid cloud card unavailable, fallback");
+                activateQueuedNotification(bubble, entry, true);
+                return;
+            }
+            FluidCloudAnimationBridge.expand(systemUiClassLoader);
+            final int[] state = bubble.captureMorphState();
+            moduleLog(Log.INFO, "morph: bubble -> fluid cloud card, target=" + target
+                    + " state=" + java.util.Arrays.toString(state));
+            bubble.morphTo(target, 400L, () -> {
+                moduleLog(Log.INFO, "morph: bubble collapsed into card");
+                if (config != null && config.isClickMorphFluidCloudEnabled()) {
+                    bubble.restoreFromMorph(state, 260L, null);
+                }
+            });
+            if (nativeFluidCloudKeys.contains(entry.notificationKey)) {
+                nativeFluidCloudKeys.remove(entry.notificationKey);
+            }
+        } catch (Throwable error) {
+            moduleLog(Log.ERROR, "morph failed", error);
+            activateQueuedNotification(bubble, entry, true);
+        }
+    }
+
     private void showQueueHead() {
+        if (currentBubble != null && !currentBubble.isAttached()) currentBubble = null;
+        if (transitioningBubble != null && !transitioningBubble.isAttached()) transitioningBubble = null;
         if (currentBubble != null || transitioningBubble != null) return;
         QueuedNotification entry = notificationQueue.peekFirst();
         if (entry == null) return;
@@ -2339,6 +2629,10 @@ public final class BubbleNotificationHook extends XposedModule {
                 && entry.notificationKey.startsWith("suggestion:");
         boolean keepFloating = suggestionEntry && config != null
                 && config.isSuggestionNoEdgeEnabled();
+        if (dismissTargetOverlay == null) {
+            dismissTargetOverlay = new DismissTargetOverlay(systemUiContext);
+        }
+        bubble.setDismissTarget(dismissTargetOverlay);
         bubble.setDockingEnabled(!keepFloating);
         if (keepFloating) {
             applyPersistedPosition(bubble, true);
@@ -2353,7 +2647,14 @@ public final class BubbleNotificationHook extends XposedModule {
         bubble.setAutoDismissValidator(this::isAutoDismissCurrentlyEnabled);
         bubble.setOnClickAction(() -> {
             QueuedNotification head = notificationQueue.peekFirst();
-            if (head != null) activateQueuedNotification(bubble, head, true);
+            if (head == null) return;
+            if (head.notificationKey != null
+                    && nativeFluidCloudKeys.contains(head.notificationKey)
+                    && config != null && config.isClickMorphFluidCloudEnabled()) {
+                morphBubbleToFluidCloud(bubble, head);
+                return;
+            }
+            activateQueuedNotification(bubble, head, true);
         });
         bubble.setOnSwipeListener(up -> {
             QueuedNotification head = notificationQueue.peekFirst();
@@ -2601,14 +2902,34 @@ public final class BubbleNotificationHook extends XposedModule {
             if (queuedChildren.size() == MAX_FAN_ITEMS) break;
         }
         if (queuedChildren.isEmpty()) return;
-        List<Drawable> icons = new ArrayList<>();
+        List<BubbleStackOverlay.Panel> panels = new ArrayList<>();
         for (QueuedNotification candidate : queuedChildren) {
-            icons.add(cloneDrawable(candidate.payload.icon));
+            NotificationPayload payload = candidate.payload;
+            boolean suggestionItem = candidate.notificationKey != null
+                    && candidate.notificationKey.startsWith("suggestion:");
+            panels.add(new BubbleStackOverlay.Panel(
+                    cloneDrawable(payload.icon),
+                    suggestionItem ? null : cloneDrawable(payload.appIcon),
+                    payload.appName,
+                    payload.title,
+                    payload.body));
         }
         dismissCurrentPreview();
         teardownUpSwipe();
+        float iconFraction = 20f / 29f;
+        try {
+            float percent = config == null ? 100f : config.getIconSizePercent();
+            iconFraction *= Math.max(0.5f, Math.min(1.8f, percent / 100f));
+        } catch (Throwable ignored) {
+        }
+        int overlayAlpha = 0;
+        try {
+            overlayAlpha = config == null ? 0 : config.getContentPreviewOverlayAlpha();
+        } catch (Throwable ignored) {
+        }
         BubbleStackOverlay overlay = new BubbleStackOverlay(
-                systemUiContext, icons, bubble.getCoreBounds(), bubble.getAlpha(), index -> {
+                systemUiContext, panels, bubble.getCoreBounds(), bubble.getAlpha(),
+                iconFraction, overlayAlpha, index -> {
                     if (index >= 0 && index < queuedChildren.size()) {
                         openExpandedNotification(queuedChildren.get(index));
                     }
@@ -2618,7 +2939,7 @@ public final class BubbleNotificationHook extends XposedModule {
             // Freeze the source bubble and hand its place to the overlay, which draws it.
             bubble.setStackExpanded(true);
             bubble.setVisibility(View.INVISIBLE);
-            moduleLog(Log.INFO, "notification bubble fan expanded; count=" + icons.size());
+            moduleLog(Log.INFO, "notification bubble fan expanded; count=" + panels.size());
         }
     }
 
@@ -2765,8 +3086,13 @@ public final class BubbleNotificationHook extends XposedModule {
         currentPreview = null;
         if (previous != null) previous.removeImmediately();
         Drawable previewIcon = cloneDrawable(payload.icon != null ? payload.icon : payload.appIcon);
+        boolean suggestionEntry = entry.notificationKey != null
+                && entry.notificationKey.startsWith("suggestion:");
+        Drawable previewPaletteIcon = suggestionEntry
+                ? cloneDrawable(payload.icon) : cloneDrawable(payload.appIcon);
         NotificationPreviewView preview = new NotificationPreviewView(
-                systemUiContext, previewIcon, payload.appName, payload.title, payload.body,
+                systemUiContext, previewIcon, previewPaletteIcon,
+                payload.appName, payload.title, payload.body,
                 config.getContentPreviewAlpha(), config.isContentPreviewAutoWidth(),
                 config.getContentPreviewWidthDp(), config.getContentPreviewOverlayAlpha());
         preview.setOnPreviewClickListener(() -> {
@@ -2807,6 +3133,7 @@ public final class BubbleNotificationHook extends XposedModule {
             }
             return false;
         } else {
+            bubble.playPreviewLink(true);
             mainHandler.removeCallbacks(previewAnchorTick);
             mainHandler.post(previewAnchorTick);
             moduleLog(Log.INFO, "notification preview shown for " + entry.packageName
@@ -4103,39 +4430,29 @@ private boolean isChannelBannerOn(String packageName, Notification notification)
             } catch (Throwable ignored) {
             }
         }
+        if (statusScrollOverlay != null) statusScrollOverlay.removeImmediately();
         if (guard != null || wakeLock != null) moduleLog(Log.INFO, "screen awake disabled");
     }
 
+    /** 临时常亮状态改为状态栏滚动通知（ticker），不再发横幅。 */
     private void showKeepScreenAwakeNotification() {
-        if (systemUiContext == null) return;
+        if (systemUiContext == null || statusScrollOverlay == null) return;
         try {
-            NotificationManager manager = systemUiContext.getSystemService(NotificationManager.class);
-            if (manager == null) return;
-            NotificationChannel channel = manager.getNotificationChannel(KEEP_AWAKE_CHANNEL_ID);
-            if (channel == null) {
-                channel = new NotificationChannel(KEEP_AWAKE_CHANNEL_ID, "临时常亮",
-                        NotificationManager.IMPORTANCE_HIGH);
-                channel.setDescription("临时保持当前界面常亮的运行状态");
-                channel.setSound(null, null);
-                channel.enableVibration(false);
-                channel.setShowBadge(false);
-                manager.createNotificationChannel(channel);
+            if (statusBarRoot == null && lastSearchedRoot != null
+                    && lastSearchedRoot.isAttachedToWindow()) {
+                findAndAttachStatusBar(lastSearchedRoot);
             }
-            Notification notification = new Notification.Builder(systemUiContext,
-                    KEEP_AWAKE_CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
-                    .setContentTitle("临时常亮已开启")
-                    .setContentText("退出当前界面或锁屏后自动关闭")
-                    .setCategory(Notification.CATEGORY_SERVICE)
-                    .setPriority(Notification.PRIORITY_HIGH)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .setLocalOnly(true)
-                    .setShowWhen(false)
-                    .build();
-            manager.notify(KEEP_AWAKE_NOTIFICATION_ID, notification);
+            if (statusBarRoot == null) {
+                moduleLog(Log.WARN, "keep-awake ticker skipped: no status bar root");
+                return;
+            }
+            statusScrollOverlay.attachTo(statusBarRoot);
+            statusScrollOverlay.show(new MaterialSuggestionIcon(MaterialSuggestionIcon.KEEP_AWAKE),
+                    "屏幕保持常亮中", Math.max(1, readStatusScrollRounds()));
+            moduleLog(Log.INFO, "keep-awake ticker shown");
+            postKeepAwakeStatusNotification();
         } catch (Throwable error) {
-            moduleLog(Log.WARN, "keep-awake status notification unavailable", error);
+            moduleLog(Log.WARN, "unable to show keep-awake ticker", error);
         }
     }
 
@@ -4320,7 +4637,31 @@ private boolean isChannelBannerOn(String packageName, Notification notification)
         if (config == null || !config.isEnabled()
                 || !config.isImmediateSuggestionsEnabled()
                 || !config.isClipboardSuggestionEnabled()) return;
+        if (!config.isClipboardKindEnabled(kind)) return;
         if (screenSuspended || isDeviceLocked()) return;
+        // 浏览器前台复制链接时，优先建议「在原应用中打开」
+        if (config.isOriginAppSuggestionEnabled()
+                && (kind == ClipboardClassifier.KIND_LINK
+                    || kind == ClipboardClassifier.KIND_APP_LINK)
+                && !TextUtils.isEmpty(appPackage)
+                && isBrowserForeground()) {
+            Intent open = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(value))
+                    .setPackage(appPackage)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            enqueueImmediateSuggestion(new ImmediateSuggestionController.Suggestion(
+                    "origin:" + kind, systemUiPackageName,
+                    new MaterialSuggestionIcon(MaterialSuggestionIcon.LINK), null,
+                    "在原应用中打开", display,
+                    () -> {
+                        try {
+                            systemUiContext.startActivity(open);
+                        } catch (Throwable error) {
+                            moduleLog(Log.WARN, "origin app suggestion failed", error);
+                        }
+                    }, 15));
+            moduleLog(Log.INFO, "origin-app suggestion queued for " + appPackage);
+            return;
+        }
         if (immediateSuggestionController == null) {
             initializeImmediateSuggestions();
         }
@@ -4341,9 +4682,13 @@ private boolean isChannelBannerOn(String packageName, Notification notification)
             if (manager == null) return;
             NotificationChannel channel =
                     manager.getNotificationChannel(KEEP_AWAKE_OFFER_CHANNEL_ID);
+            if (channel != null && channel.getImportance() > NotificationManager.IMPORTANCE_LOW) {
+                manager.deleteNotificationChannel(KEEP_AWAKE_OFFER_CHANNEL_ID);
+                channel = null;
+            }
             if (channel == null) {
                 channel = new NotificationChannel(KEEP_AWAKE_OFFER_CHANNEL_ID, "临时常亮提示",
-                        NotificationManager.IMPORTANCE_DEFAULT);
+                        NotificationManager.IMPORTANCE_LOW);
                 channel.setDescription("显示临时常亮建议及其状态栏通知");
                 channel.setSound(null, null);
                 channel.enableVibration(false);
@@ -4382,6 +4727,76 @@ private boolean isChannelBannerOn(String packageName, Notification notification)
             moduleLog(Log.INFO, "keep-awake offer posted to the status bar");
         } catch (Throwable error) {
             moduleLog(Log.WARN, "unable to post keep-awake notification", error);
+        }
+    }
+
+    /** 静默常驻通知：让通知中心也能看到「临时常亮」状态，但不弹横幅。 */
+    private void postKeepAwakeStatusNotification() {
+        try {
+            NotificationManager manager = systemUiContext.getSystemService(NotificationManager.class);
+            if (manager == null) return;
+            NotificationChannel channel =
+                    manager.getNotificationChannel(KEEP_AWAKE_STATE_CHANNEL_ID);
+            if (channel == null) {
+                channel = new NotificationChannel(KEEP_AWAKE_STATE_CHANNEL_ID, "临时常亮",
+                        NotificationManager.IMPORTANCE_DEFAULT);
+                channel.setDescription("临时保持当前界面常亮的运行状态");
+                channel.setSound(null, null);
+                channel.enableVibration(false);
+                channel.setShowBadge(false);
+                channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                manager.createNotificationChannel(channel);
+            }
+            Notification notification = new Notification.Builder(systemUiContext, KEEP_AWAKE_STATE_CHANNEL_ID)
+                    .setSmallIcon(buildKeepAwakeStatusIcon())
+                    .setContentTitle("临时常亮已开启")
+                    .setContentText("退出当前界面或锁屏后自动关闭")
+                    .setCategory(Notification.CATEGORY_SERVICE)
+                    .setPriority(Notification.PRIORITY_LOW)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setLocalOnly(true)
+                    .setShowWhen(false)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .setNumber(1)
+                    .build();
+            manager.notify(KEEP_AWAKE_NOTIFICATION_ID, notification);
+        } catch (Throwable error) {
+            moduleLog(Log.WARN, "unable to post keep-awake status notification", error);
+        }
+    }
+
+    /** 状态栏小图标：太阳。自己画，避免用系统资源时状态栏不显示。 */
+    private Icon buildKeepAwakeStatusIcon() {
+        try {
+            int size = Math.max(24, Math.round(24 * systemUiContext.getResources()
+                    .getDisplayMetrics().density));
+            android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(
+                    size, size, android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap);
+            android.graphics.Paint paint = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(android.graphics.Color.WHITE);
+            paint.setStyle(android.graphics.Paint.Style.FILL);
+            float s = size / 24f;
+            canvas.drawCircle(12f * s, 12f * s, 4.6f * s, paint);
+            paint.setStyle(android.graphics.Paint.Style.STROKE);
+            paint.setStrokeWidth(2f * s);
+            paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            for (int i = 0; i < 8; i++) {
+                double angle = Math.PI / 4 * i;
+                float inner = 7.6f * s;
+                float outer = 10.6f * s;
+                canvas.drawLine(
+                        12f * s + (float) Math.cos(angle) * inner,
+                        12f * s + (float) Math.sin(angle) * inner,
+                        12f * s + (float) Math.cos(angle) * outer,
+                        12f * s + (float) Math.sin(angle) * outer, paint);
+            }
+            return Icon.createWithBitmap(bitmap);
+        } catch (Throwable error) {
+            moduleLog(Log.WARN, "keep-awake icon fallback", error);
+            return Icon.createWithResource("android", android.R.drawable.ic_lock_idle_lock);
         }
     }
 

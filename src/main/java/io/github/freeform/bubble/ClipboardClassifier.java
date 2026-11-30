@@ -26,6 +26,9 @@ final class ClipboardClassifier {
     /** At most this many bubbles for one copied text. */
     static final int MAX_RESULTS = 4;
     static final int KIND_COORDINATES = 7;
+    static final int KIND_SCHEDULE = 8;
+    /** 口令类分享（淘口令、抖音口令、地图分享等），value 是目标包名。 */
+    static final int KIND_SHARE_CODE = 9;
 
     static final class Result {
         final int kind;
@@ -71,6 +74,23 @@ final class ClipboardClassifier {
         HOST_APPS.put("music.163.com", "com.netease.cloudmusic");
         HOST_APPS.put("i.y.qq.com", "com.tencent.qqmusic");
         HOST_APPS.put("y.qq.com", "com.tencent.qqmusic");
+
+        // 电商与常用 App：复制链接时优先用已安装的对应应用打开
+        HOST_APPS.put("taobao.com", "com.taobao.taobao");
+        HOST_APPS.put("tmall.com", "com.taobao.taobao");
+        HOST_APPS.put("tb.cn", "com.taobao.taobao");
+        HOST_APPS.put("jd.com", "com.jingdong.app.mall");
+        HOST_APPS.put("jd.hk", "com.jingdong.app.mall");
+        HOST_APPS.put("3.cn", "com.jingdong.app.mall");
+        HOST_APPS.put("pinduoduo.com", "com.xunmeng.pinduoduo");
+        HOST_APPS.put("yangkeduo.com", "com.xunmeng.pinduoduo");
+        HOST_APPS.put("1688.com", "com.alibaba.wireless");
+        HOST_APPS.put("meituan.com", "com.sankuai.meituan");
+        HOST_APPS.put("dianping.com", "com.dianping.v1");
+        HOST_APPS.put("kuaishou.com", "com.smile.gifmaker");
+        HOST_APPS.put("ximalaya.com", "com.ximalaya.ting.android");
+        HOST_APPS.put("douban.com", "com.douban.frodo");
+        HOST_APPS.put("smzdm.com", "com.smzdm.client.android");
 
         HOST_APPS.put("surl.amap.com", "com.autonavi.minimap");
         HOST_APPS.put("uri.amap.com", "com.autonavi.minimap");
@@ -178,6 +198,54 @@ final class ClipboardClassifier {
      * card for example yields an address, a phone number and a share link at once, and each of
      * them deserves its own bubble.
      */
+    /** 识别「2026-10-24 19:00」「2026年10月24日 19:00」这类完整日期时间。 */
+    private static long scheduleEpoch(String text) {
+        try {
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                    "(\\d{4})[-/年](\\d{1,2})[-/月](\\d{1,2})日?[\\sT]*(\\d{1,2})[:：](\\d{2})")
+                    .matcher(text);
+            if (!m.find()) return 0L;
+            java.util.Calendar calendar = java.util.Calendar.getInstance();
+            calendar.set(Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)) - 1,
+                    Integer.parseInt(m.group(3)), Integer.parseInt(m.group(4)),
+                    Integer.parseInt(m.group(5)), 0);
+            calendar.set(java.util.Calendar.MILLISECOND, 0);
+            return calendar.getTimeInMillis();
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    /** 口令 → 目标应用包名。命中返回包名，否则 null。 */
+    private static final String[][] SHARE_CODE_APPS = {
+            {"淘宝", "com.taobao.taobao"}, {"天猫", "com.taobao.taobao"},
+            {"抖音", "com.ss.android.ugc.aweme"},
+            {"拼多多", "com.xunmeng.pinduoduo"},
+            {"京东", "com.jingdong.app.mall"},
+            {"美团", "com.sankuai.meituan"},
+            {"饿了么", "me.ele"},
+            {"支付宝", "com.eg.android.AlipayGphone"},
+            {"高德地图", "com.autonavi.minimap"}, {"高德", "com.autonavi.minimap"},
+            {"百度地图", "com.baidu.BaiduMap"},
+            {"微博", "com.sina.weibo"},
+            {"小红书", "com.xingin.xhs"},
+            {"快手", "com.smile.gifmaker"},
+            {"闲鱼", "com.taobao.idlefish"},
+    };
+
+    static String shareCodeTarget(String text) {
+        if (text == null) return null;
+        String value = text.trim();
+        if (value.isEmpty() || value.length() > 2000) return null;
+        boolean hasOpenHint = value.contains("打开") || value.contains("复制")
+                || value.contains("口令") || value.contains("粘贴");
+        if (!hasOpenHint) return null;
+        for (String[] entry : SHARE_CODE_APPS) {
+            if (value.contains(entry[0])) return entry[1];
+        }
+        return null;
+    }
+
     static List<Result> classifyAll(String rawText) {
         List<Result> results = new ArrayList<>();
         if (rawText == null) return results;
@@ -215,6 +283,16 @@ final class ClipboardClassifier {
 
         String address = address(plain);
         if (address != null) results.add(new Result(KIND_ADDRESS, address, display, null));
+
+        String shareCode = shareCodeTarget(text);
+        if (shareCode != null) {
+            results.add(new Result(KIND_SHARE_CODE, shareCode, display, shareCode));
+        }
+
+        long schedule = scheduleEpoch(text);
+        if (schedule > 0) {
+            results.add(new Result(KIND_SCHEDULE, String.valueOf(schedule), display, null));
+        }
 
         // Keep the highest priority items only, and never the same value twice.
         List<Result> unique = new ArrayList<>();

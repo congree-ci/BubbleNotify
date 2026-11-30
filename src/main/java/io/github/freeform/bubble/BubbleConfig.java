@@ -52,6 +52,8 @@ public final class BubbleConfig {
     private static final String KEY_AWAKE_PROMPT = "screen_awake_prompt";
     private static final String KEY_CLEAR_STATUS_ON_SWIPE = "clear_status_on_down_swipe";
     private static final String KEY_INCLUDE_FLUID_CLOUD = "include_fluid_cloud_notifications";
+    /** 点击流体云来源的气泡时，连续形变为流体云卡片。 */
+    private static final String KEY_CLICK_MORPH_FLUID_CLOUD = "click_morph_fluid_cloud";
     private static final String KEY_IMMEDIATE_SUGGESTIONS = "immediate_suggestions";
     /** Temporary suggestions keep their position instead of docking to the screen edge. */
     private static final String KEY_SUGGESTION_NO_EDGE = "suggestion_no_edge";
@@ -59,6 +61,17 @@ public final class BubbleConfig {
     private static final String KEY_SUGGEST_MUSIC = "suggest_music";
     private static final String KEY_SUGGEST_APP_INSTALL = "suggest_app_install";
     private static final String KEY_SUGGEST_CLIPBOARD = "suggest_clipboard";
+    private static final String KEY_SUGGEST_CLIP_LINK = "suggest_clip_link";
+    private static final String KEY_SUGGEST_CLIP_APP_LINK = "suggest_clip_app_link";
+    private static final String KEY_SUGGEST_CLIP_PHONE = "suggest_clip_phone";
+    private static final String KEY_SUGGEST_CLIP_SHOPPING = "suggest_clip_shopping";
+    private static final String KEY_SUGGEST_CLIP_EXPRESS = "suggest_clip_express";
+    private static final String KEY_SUGGEST_CLIP_ADDRESS = "suggest_clip_address";
+    private static final String KEY_SUGGEST_CLIP_SCHEDULE = "suggest_clip_schedule";
+    private static final String KEY_SUGGEST_FLOAT = "suggest_float_window";
+    private static final String KEY_SUGGEST_CLIP_CODE = "suggest_clip_share_code";
+    private static final String KEY_SETTINGS_ENTRY = "settings_entry_enabled";
+    private static final String KEY_SUGGEST_ORIGIN = "suggest_origin_app";
 
     public static final int CONTENT_AUTO = 0;
     public static final int CONTENT_ABOVE = 1;
@@ -502,6 +515,16 @@ public final class BubbleConfig {
         syncMirror();
     }
 
+    public boolean isClickMorphFluidCloudEnabled() {
+        return preferences != null && preferences.getBoolean(KEY_CLICK_MORPH_FLUID_CLOUD, true);
+    }
+
+    public void setClickMorphFluidCloudEnabled(boolean enabled) {
+        if (preferences == null) return;
+        preferences.edit().putBoolean(KEY_CLICK_MORPH_FLUID_CLOUD, enabled).commit();
+        syncMirror();
+    }
+
     /**
      * 临时通知（即时建议）不贴边：开启后建议气泡停在既设位置，不会吸附/半隐藏在屏幕边缘，
      * 也不会因为贴边而变成半透明。
@@ -551,6 +574,82 @@ public final class BubbleConfig {
 
     public boolean isClipboardSuggestionEnabled() {
         return preferences != null && preferences.getBoolean(KEY_SUGGEST_CLIPBOARD, false);
+    }
+
+    /** 是否在系统设置「通知与控制中心」里显示本模块入口。 */
+    public boolean isSettingsEntryEnabled() {
+        return preferences == null || preferences.getBoolean(KEY_SETTINGS_ENTRY, true);
+    }
+
+    public void setSettingsEntryEnabled(boolean enabled) {
+        if (preferences == null) return;
+        preferences.edit().putBoolean(KEY_SETTINGS_ENTRY, enabled).commit();
+        syncMirror();
+    }
+
+    public boolean isFloatWindowSuggestionEnabled() {
+        return preferences == null || preferences.getBoolean(KEY_SUGGEST_FLOAT, true);
+    }
+
+    public void setFloatWindowSuggestionEnabled(boolean enabled) {
+        if (preferences == null) return;
+        preferences.edit().putBoolean(KEY_SUGGEST_FLOAT, enabled).commit();
+        syncMirror();
+    }
+
+    public boolean isOriginAppSuggestionEnabled() {
+        return preferences == null || preferences.getBoolean(KEY_SUGGEST_ORIGIN, true);
+    }
+
+    public void setOriginAppSuggestionEnabled(boolean enabled) {
+        if (preferences == null) return;
+        preferences.edit().putBoolean(KEY_SUGGEST_ORIGIN, enabled).commit();
+        syncMirror();
+    }
+
+    public boolean isClipboardKindEnabled(int kind) {
+        if (preferences == null) return true;
+        switch (kind) {
+            case ClipboardClassifier.KIND_LINK:
+                return preferences.getBoolean(KEY_SUGGEST_CLIP_LINK, true);
+            case ClipboardClassifier.KIND_APP_LINK:
+                return preferences.getBoolean(KEY_SUGGEST_CLIP_APP_LINK, true);
+            case ClipboardClassifier.KIND_PHONE:
+                return preferences.getBoolean(KEY_SUGGEST_CLIP_PHONE, true);
+            case ClipboardClassifier.KIND_SHOPPING:
+                return preferences.getBoolean(KEY_SUGGEST_CLIP_SHOPPING, true);
+            case ClipboardClassifier.KIND_EXPRESS:
+                return preferences.getBoolean(KEY_SUGGEST_CLIP_EXPRESS, true);
+            case ClipboardClassifier.KIND_ADDRESS:
+            case ClipboardClassifier.KIND_COORDINATES:
+                return preferences.getBoolean(KEY_SUGGEST_CLIP_ADDRESS, true);
+            case ClipboardClassifier.KIND_SCHEDULE:
+                return preferences.getBoolean(KEY_SUGGEST_CLIP_SCHEDULE, true);
+            case ClipboardClassifier.KIND_SHARE_CODE:
+                return preferences.getBoolean(KEY_SUGGEST_CLIP_CODE, true);
+            default:
+                return true;
+        }
+    }
+
+    public void setClipboardKindEnabled(int kind, boolean enabled) {
+        if (preferences == null) return;
+        String key = null;
+        switch (kind) {
+            case ClipboardClassifier.KIND_LINK: key = KEY_SUGGEST_CLIP_LINK; break;
+            case ClipboardClassifier.KIND_APP_LINK: key = KEY_SUGGEST_CLIP_APP_LINK; break;
+            case ClipboardClassifier.KIND_PHONE: key = KEY_SUGGEST_CLIP_PHONE; break;
+            case ClipboardClassifier.KIND_SHOPPING: key = KEY_SUGGEST_CLIP_SHOPPING; break;
+            case ClipboardClassifier.KIND_EXPRESS: key = KEY_SUGGEST_CLIP_EXPRESS; break;
+            case ClipboardClassifier.KIND_ADDRESS:
+            case ClipboardClassifier.KIND_COORDINATES: key = KEY_SUGGEST_CLIP_ADDRESS; break;
+            case ClipboardClassifier.KIND_SCHEDULE: key = KEY_SUGGEST_CLIP_SCHEDULE; break;
+            case ClipboardClassifier.KIND_SHARE_CODE: key = KEY_SUGGEST_CLIP_CODE; break;
+            default: break;
+        }
+        if (key == null) return;
+        preferences.edit().putBoolean(key, enabled).commit();
+        syncMirror();
     }
 
     public void setClipboardSuggestionEnabled(boolean enabled) {

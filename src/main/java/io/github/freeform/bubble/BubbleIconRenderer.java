@@ -25,28 +25,12 @@ final class BubbleIconRenderer {
         if (drawable == null || radius <= 0f) return;
         int size = Math.max(2, Math.round(radius * 2f));
         Bitmap bitmap = bitmapFor(drawable, size);
-        float[] vertices = new float[(MESH + 1) * (MESH + 1) * 2];
-        int offset = 0;
-        for (int row = 0; row <= MESH; row++) {
-            float ny = row * 2f / MESH - 1f;
-            for (int column = 0; column <= MESH; column++) {
-                float nx = column * 2f / MESH - 1f;
-                float distanceSquared = Math.min(1f, nx * nx + ny * ny);
-                float horizontalLens = 1f + 0.22f * (1f - distanceSquared);
-                float verticalLens = 1f + 0.16f * (1f - distanceSquared);
-                float centerBias = 1f - distanceSquared;
-                vertices[offset++] = centerX + radius * nx * horizontalLens
-                        - radius * 0.055f * centerBias;
-                vertices[offset++] = centerY + radius * ny * verticalLens
-                        - radius * 0.035f * centerBias;
-            }
-        }
-
+        // 平面绘制：不再做球面/透镜网格变形，直线保持直线。
         clip.reset();
         clip.addCircle(centerX, centerY, radius, Path.Direction.CW);
         int save = canvas.save();
         canvas.clipPath(clip);
-        canvas.drawBitmapMesh(bitmap, MESH, MESH, vertices, 0, null, 0, PAINT);
+        canvas.drawBitmap(bitmap, centerX - radius, centerY - radius, PAINT);
         canvas.restoreToCount(save);
     }
 

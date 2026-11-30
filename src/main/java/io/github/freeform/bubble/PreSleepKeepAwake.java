@@ -171,19 +171,109 @@ public final class PreSleepKeepAwake extends XposedModule {
         setArmed(0);
     }
 
+    /** 尝试直接拿 SystemUI 自己的 Context；隐藏 API 受限时返回 null。 */
+    private static Context getUiApplicationContext() {
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            Object thread = activityThread.getMethod("currentActivityThread").invoke(null);
+            if (thread != null) {
+                try {
+                    Object sysui = activityThread.getMethod("getSystemUiContext").invoke(thread);
+                    if (sysui instanceof Context) return (Context) sysui;
+                } catch (Throwable ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Class<?> activityThread = Class.forName("android.app.ActivityThread");
+            Object app = activityThread.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) return ((Context) app).getApplicationContext();
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private boolean uiInitialized;
+
+    /** 由主模块（BubbleNotificationHook）在拿到 SystemUI Context 后注入，避免重复取上下文失败。 */
+    private static volatile PreSleepKeepAwake sInstance;
+    private static volatile Context sPendingContext;
+
+    /** 主模块初始化完成时调用；同一进程内可直接复用它的 Context。 */
+    public static void onSystemUiContextReady(Context context) {
+        if (context == null || !SYSTEM_UI.equals(context.getPackageName())) return;
+        sPendingContext = context;
+        PreSleepKeepAwake instance = sInstance;
+        if (instance != null) {
+            instance.ui.post(() -> instance.initWith(context));
+        }
+    }
+
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         if (!SYSTEM_UI.equals(param.getPackageName()) || !param.isFirstPackage()) return;
         log("SystemUI keep-awake controller starting");
+        sInstance = this;
+        Context pending = sPendingContext;
+        if (pending != null) {
+            initWith(pending);
+            return;
+        }
+        scheduleUiContext(0);
+    }
+
+    /**
+     * 取 SystemUI 自己的 Context。参考 oupao-window 的做法：
+     * 直接反射拿不到时用公开 API createPackageContext("com.android.systemui")，
+     * 得到的 Context 包名与进程 uid 一致，AMS 的归属校验才能过。
+     * 延迟重试，避免在 Application 创建期间重入 LoadedApk。
+     */
+    private void scheduleUiContext(final int attempt) {
+        ui.postDelayed(() -> {
+            Context context = getUiApplicationContext();
+            if (context == null || "android".equals(context.getPackageName())) {
+                Context system = getSystemContext();
+                if (system != null) {
+                    try {
+                        context = system.createPackageContext(
+                                SYSTEM_UI, Context.CONTEXT_IGNORE_SECURITY);
+                    } catch (Throwable e) {
+                        log("createPackageContext failed: " + e);
+                    }
+                }
+            }
+            if (context != null && SYSTEM_UI.equals(context.getPackageName())) {
+                initWith(context);
+                return;
+            }
+            // 不再放弃：SystemUI 进程可能在任意时刻重建，继续低频重试
+            if (attempt == 0 || attempt % 15 == 0) {
+                log("SystemUI context not ready; retrying (attempt=" + attempt + ")");
+            }
+            scheduleUiContext(attempt + 1);
+        }, attempt == 0 ? 1500L : 2000L);
+    }
+
+    private void initWith(Context base) {
+        if (uiInitialized) return;
         try {
-            sysContext = getSystemContext();
-            if (sysContext == null) return;
-            wm = (WindowManager) sysContext.getSystemService(Context.WINDOW_SERVICE);
-            power = (PowerManager) sysContext.getSystemService(Context.POWER_SERVICE);
-            IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
-            sysContext.registerReceiver(screenOffReceiver, filter);
+            if (base == null) return;
+            log("using context package=" + base.getPackageName());
+            sysContext = base;
+            wm = (WindowManager) base.getSystemService(Context.WINDOW_SERVICE);
+            power = (PowerManager) base.getSystemService(Context.POWER_SERVICE);
+            // 注册广播只是优化：轮询里已经用 isInteractive() 处理息屏。
+            // 某些 ROM 对 createPackageContext 得到的 Context 仍会拒绝注册，不能因此放弃初始化。
+            try {
+                IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+                base.registerReceiver(screenOffReceiver, filter);
+            } catch (Throwable e) {
+                log("screen-off receiver unavailable (poll still handles it): " + e);
+            }
             clearArmed();
             ui.post(pollTask);
+            uiInitialized = true;
         } catch (Throwable e) {
             log("SystemUI keep-awake controller init failed: " + e);
         }
@@ -219,7 +309,8 @@ public final class PreSleepKeepAwake extends XposedModule {
             overlay.setBackgroundColor(Color.TRANSPARENT);
             overlay.setOnTouchListener((v, event) -> {
                 if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-                    handleDimTap();
+                    // 输入线程里只做投递，避免卡住输入分发
+                    ui.post(this::handleDimTap);
                     return true;
                 }
                 return true; // consume taps during the dim window
@@ -235,11 +326,20 @@ public final class PreSleepKeepAwake extends XposedModule {
             params.setTitle("PreSleepTapCapture");
             wm.addView(overlay, params);
             tapOverlay = overlay;
+            ui.removeCallbacks(overlayTimeout);
+            ui.postDelayed(overlayTimeout, 6000L);
             log("tap-capture overlay shown (screen about to sleep)");
         } catch (Throwable e) {
             log("failed to show tap overlay: " + e);
         }
     }
+
+    private final Runnable overlayTimeout = () -> {
+        if (tapOverlay != null) {
+            removeOverlay();
+            log("tap-capture overlay timed out");
+        }
+    };
 
     private void removeOverlay() {
         View overlay = tapOverlay;
@@ -283,7 +383,9 @@ public final class PreSleepKeepAwake extends XposedModule {
     }
 
     private void showBubble() {
-        if (bubble != null || sysContext == null) return;
+        if (sysContext == null) return;
+        if (bubble != null && !bubble.isAttached()) bubble = null;
+        if (bubble != null) return;
         try {
             BubbleConfig loadedConfig = BubbleConfig.fromProvider(sysContext);
             if (loadedConfig == null) loadedConfig = new BubbleConfig(sysContext);
@@ -369,6 +471,7 @@ public final class PreSleepKeepAwake extends XposedModule {
         if (!keepAwake) return;
         keepAwake = false;
         keepBaselineForeground = null;
+        clearArmed();
         releaseKeepWindow();
         if (bubble != null) {
             bubble.dismiss();

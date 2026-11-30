@@ -119,6 +119,120 @@ final class MaterialPalette {
                 colors[12], colors[13], colors[14], colors[15], colors[16], dark);
     }
 
+    /**
+     * 以种子色生成 Monet 风格色调（HSL 近似 HCT）。
+     * 取不到种子色时由调用方回退 {@link #resolve(Context)}。
+     */
+    static MaterialPalette fromSeed(int seed, boolean dark) {
+        float[] hsv = new float[3];
+        android.graphics.Color.colorToHSV(seed, hsv);
+        float hue = hsv[0];
+        float chroma = Math.max(0.30f, Math.min(0.62f, hsv[1]));
+        if (dark) {
+            return new MaterialPalette(
+                    tone(hue, chroma * 0.85f, 0.80f),   // primary
+                    tone(hue, chroma * 0.35f, 0.18f),   // onPrimary
+                    tone(hue, chroma * 0.75f, 0.30f),   // primaryContainer
+                    tone(hue, chroma * 0.45f, 0.90f),   // onPrimaryContainer
+                    tone(hue, chroma * 0.55f, 0.26f),   // secondaryContainer
+                    tone(hue, chroma * 0.30f, 0.86f),   // onSecondaryContainer
+                    tone(hue + 60f, chroma * 0.55f, 0.30f), // tertiaryContainer
+                    tone(hue + 60f, chroma * 0.30f, 0.86f), // onTertiaryContainer
+                    tone(hue, 0.10f, 0.07f),            // surface
+                    tone(hue, 0.10f, 0.09f),            // surfaceContainerLow
+                    tone(hue, 0.10f, 0.12f),            // surfaceContainer
+                    tone(hue, 0.11f, 0.16f),            // surfaceContainerHigh
+                    tone(hue, 0.12f, 0.20f),            // surfaceContainerHighest
+                    tone(hue, 0.06f, 0.92f),            // onSurface
+                    tone(hue, 0.08f, 0.80f),            // onSurfaceVariant
+                    tone(hue, 0.10f, 0.65f),            // outline
+                    tone(hue, 0.08f, 0.35f),            // outlineVariant
+                    true);
+        }
+        return new MaterialPalette(
+                tone(hue, chroma, 0.40f),               // primary
+                tone(hue, 0.25f, 0.99f),                // onPrimary
+                tone(hue, chroma * 0.80f, 0.90f),       // primaryContainer
+                tone(hue, chroma * 0.50f, 0.10f),       // onPrimaryContainer
+                tone(hue, chroma * 0.45f, 0.92f),       // secondaryContainer
+                tone(hue, chroma * 0.30f, 0.16f),       // onSecondaryContainer
+                tone(hue + 60f, chroma * 0.45f, 0.90f), // tertiaryContainer
+                tone(hue + 60f, chroma * 0.30f, 0.14f), // onTertiaryContainer
+                tone(hue, 0.10f, 0.98f),                // surface
+                tone(hue, 0.10f, 0.96f),                // surfaceContainerLow
+                tone(hue, 0.11f, 0.93f),                // surfaceContainer
+                tone(hue, 0.12f, 0.90f),                // surfaceContainerHigh
+                tone(hue, 0.13f, 0.87f),                // surfaceContainerHighest
+                tone(hue, 0.10f, 0.10f),                // onSurface
+                tone(hue, 0.09f, 0.35f),                // onSurfaceVariant
+                tone(hue, 0.10f, 0.55f),                // outline
+                tone(hue, 0.08f, 0.75f),                // outlineVariant
+                false);
+    }
+
+    /**
+     * 从通知小图标里提种子色：忽略透明/近白/近黑像素，按色相分桶取权重最高者。
+     * 提不出（纯单色图标等）返回 null，由调用方回退系统 Monet。
+     */
+    static MaterialPalette fromIcon(android.graphics.drawable.Drawable icon, boolean dark) {
+        int seed = dominantColor(icon);
+        return seed == 0 ? null : fromSeed(seed, dark);
+    }
+
+    static int dominantColor(android.graphics.drawable.Drawable icon) {
+        if (icon == null) return 0;
+        android.graphics.Bitmap bitmap = null;
+        try {
+            int size = 32;
+            bitmap = android.graphics.Bitmap.createBitmap(size, size,
+                    android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap);
+            icon.setBounds(0, 0, size, size);
+            icon.draw(canvas);
+            float[] hsv = new float[3];
+            float[] weights = new float[36];
+            int[] samples = new int[36];
+            for (int y = 0; y < size; y++) {
+                for (int x = 0; x < size; x++) {
+                    int pixel = bitmap.getPixel(x, y);
+                    int alpha = android.graphics.Color.alpha(pixel);
+                    if (alpha < 128) continue;
+                    android.graphics.Color.colorToHSV(pixel, hsv);
+                    if (hsv[2] > 0.95f || hsv[2] < 0.08f) continue;
+                    if (hsv[1] < 0.12f) continue;
+                    int bucket = Math.min(35, (int) (hsv[0] / 10f));
+                    float weight = hsv[1] * (alpha / 255f);
+                    weights[bucket] += weight;
+                    samples[bucket]++;
+                }
+            }
+            int best = -1;
+            float bestWeight = 0f;
+            for (int i = 0; i < weights.length; i++) {
+                if (samples[i] < 3) continue;
+                if (weights[i] > bestWeight) {
+                    bestWeight = weights[i];
+                    best = i;
+                }
+            }
+            if (best < 0) return 0;
+            return android.graphics.Color.HSVToColor(
+                    new float[]{best * 10f + 5f, 0.62f, 0.72f});
+        } catch (Throwable ignored) {
+            return 0;
+        } finally {
+            if (bitmap != null) bitmap.recycle();
+        }
+    }
+
+    private static int tone(float hue, float saturation, float lightness) {
+        float h = ((hue % 360f) + 360f) % 360f;
+        return android.graphics.Color.HSVToColor(new float[]{
+                h,
+                Math.max(0f, Math.min(1f, saturation)),
+                Math.max(0f, Math.min(1f, lightness))});
+    }
+
     private static int systemColor(Context context, int id) {
         try {
             return context.getColor(id);

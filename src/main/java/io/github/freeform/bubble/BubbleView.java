@@ -56,6 +56,7 @@ public final class BubbleView extends View {
     private final Paint corePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint highlightPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint dismissBadgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint childCorePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint childRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint burstPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -135,6 +136,8 @@ public final class BubbleView extends View {
     private boolean landscape;
     private boolean pointerDown;
     private boolean dragging;
+    private boolean bottomDismissArmed;
+    private DismissTargetOverlay dismissTarget;
     private float downRawX;
     private float downRawY;
     private float orbitPhase;
@@ -146,6 +149,10 @@ public final class BubbleView extends View {
     private Drawable appBadgeIcon;
     private float appBadgeScale;
     private ValueAnimator appBadgeAnimator;
+    private ValueAnimator morphAnimator;
+    private ValueAnimator previewLinkAnimator;
+    private MaterialPalette palette;
+    private MaterialPalette systemPalette;
     private boolean imeAvoiding;
     private int imeRestoreY;
     private Drawable outgoingIcon;
@@ -210,22 +217,49 @@ public final class BubbleView extends View {
                 : Color.argb(190, 255, 255, 255));
         badgeRingPaint.setStyle(Paint.Style.STROKE);
         badgeRingPaint.setStrokeWidth(dp(1f));
-        badgeRingPaint.setColor(Color.argb(215, 255, 255, 255));
+        badgeRingPaint.setColor(darkMode ? Color.argb(210, 200, 220, 240)
+                : Color.argb(200, 60, 90, 120));
         badgeTextPaint.setTextAlign(Paint.Align.CENTER);
         badgeTextPaint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        badgeTextPaint.setColor(darkMode ? Color.rgb(238, 246, 250)
-                : Color.rgb(37, 48, 58));
+        badgeTextPaint.setColor(darkMode ? Color.rgb(238, 246, 250) : Color.rgb(37, 48, 58));
         badgeTextOutlinePaint.setTextAlign(Paint.Align.CENTER);
         badgeTextOutlinePaint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         badgeTextOutlinePaint.setStyle(Paint.Style.STROKE);
         badgeTextOutlinePaint.setStrokeWidth(dp(1.4f));
-        badgeTextOutlinePaint.setColor(Color.argb(225, 255, 255, 255));
+        badgeTextOutlinePaint.setColor(Color.argb(235, 250, 252, 255));
         appBadgePaint.setColor(darkMode ? Color.argb(235, 12, 20, 27)
                 : Color.argb(220, 34, 48, 60));
         appBadgeRingPaint.setStyle(Paint.Style.STROKE);
         appBadgeRingPaint.setStrokeWidth(dp(0.85f));
         appBadgeRingPaint.setColor(darkMode ? Color.argb(230, 18, 24, 30)
                 : Color.argb(235, 255, 255, 255));
+        systemPalette = MaterialPalette.resolve(getContext());
+        palette = resolvePalette(icon);
+        applyPalettePaints();
+    }
+
+    private MaterialPalette resolvePalette(Drawable source) {
+        MaterialPalette fromIcon = MaterialPalette.fromIcon(source, darkMode);
+        return fromIcon != null ? fromIcon : MaterialPalette.resolve(getContext());
+    }
+
+    /** 让气泡玻璃与内容浮层同一套取色：图标色 → Monet 调色。 */
+    private void applyPalettePaints() {
+        if (palette == null) return;
+        ringPaint.setColor(withAlpha(palette.primary, darkMode ? 176 : 168));
+        childRingPaint.setColor(withAlpha(palette.primary, darkMode ? 150 : 132));
+        childCorePaint.setColor(withAlpha(palette.surfaceContainerLow, darkMode ? 220 : 214));
+        highlightPaint.setColor(withAlpha(palette.onSurface, darkMode ? 60 : 84));
+        MaterialPalette monet = systemPalette != null ? systemPalette : palette;
+        badgeRingPaint.setColor(withAlpha(monet.primary, darkMode ? 210 : 200));
+        badgeTextPaint.setColor(monet.onPrimaryContainer);
+        badgeTextOutlinePaint.setColor(withAlpha(monet.primaryContainer, 235));
+        if (getWidth() > 0 && getHeight() > 0) rebuildGlassShaders();
+    }
+
+    private static int withAlpha(int color, int alpha) {
+        return Color.argb(Math.max(0, Math.min(255, alpha)),
+                Color.red(color), Color.green(color), Color.blue(color));
     }
 
     public void setIcon(Drawable icon) {
@@ -235,6 +269,9 @@ public final class BubbleView extends View {
         iconTransition = 1f;
         this.icon = icon;
         invalidate();
+        systemPalette = MaterialPalette.resolve(getContext());
+        palette = resolvePalette(icon);
+        applyPalettePaints();
     }
 
     /**
@@ -352,6 +389,7 @@ public final class BubbleView extends View {
         iconAnimator.start();
     }
 
+
     public void setAppBadge(Drawable nextIcon) {
         if (appBadgeAnimator != null) appBadgeAnimator.cancel();
         appBadgeIcon = nextIcon;
@@ -448,6 +486,10 @@ public final class BubbleView extends View {
         dragStartedAction = action;
     }
 
+    public void setDismissTarget(DismissTargetOverlay target) {
+        dismissTarget = target;
+    }
+
     public void setOnBottomDismissAction(Runnable action) {
         bottomDismissAction = action;
     }
@@ -503,6 +545,165 @@ public final class BubbleView extends View {
     public Rect getWindowBounds() {
         int logicalY = imeAvoiding ? imeRestoreY : params.y;
         return new Rect(params.x, logicalY, params.x + viewSize, logicalY + viewSize);
+    }
+
+    /** 形变前的窗口状态（x, y, width, height），用于结束后回位。 */
+    /**
+     * 内容浮层弹出/收起时的气泡联动：朝浮层方向微移并轻微放大，表明浮层是从气泡里出来的。
+     * 用窗口几何（params + updateViewLayout）实现，避免 View 缩放被窗口裁剪。
+     */
+    public void playPreviewLink(boolean showing) {
+        cancelPreviewLinkAnimator();
+        int computedDirX = 0;
+        int computedDirY = 0;
+        try {
+            int width = getResources().getDisplayMetrics().widthPixels;
+            int centerX = params.x + params.width / 2;
+            // 浮层出现在气泡内侧，气泡朝浮层方向轻推。
+            computedDirX = centerX < width / 2 ? 1 : -1;
+        } catch (Throwable ignored) {
+        }
+        final int dirX = computedDirX;
+        final int dirY = computedDirY;
+        if (!attached) return;
+        final int baseX = params.x;
+        final int baseY = params.y;
+        final int baseW = params.width;
+        final int baseH = params.height;
+        final float distance = dp(4f);
+        final float grow = showing ? 1.06f : 1.03f;
+        ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(showing ? 220L : 180L);
+        animator.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));
+        animator.addUpdateListener(animation -> {
+            float t = (float) animation.getAnimatedValue();
+            // 前段外拉、后段回弹到基准：用 sin 曲线做一次"呼吸"。
+            float wave = (float) Math.sin(Math.PI * t) * (showing ? 1f : 0.6f);
+            params.x = baseX + Math.round(distance * wave * dirX);
+            params.y = baseY + Math.round(distance * wave * dirY);
+            params.width = Math.max(1, Math.round(baseW * (1f + (grow - 1f) * wave)));
+            params.height = Math.max(1, Math.round(baseH * (1f + (grow - 1f) * wave)));
+            try {
+                windowManager.updateViewLayout(this, params);
+            } catch (Throwable ignored) {
+            }
+        });
+        animator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                if (previewLinkAnimator != animator) return;
+                previewLinkAnimator = null;
+                params.x = baseX;
+                params.y = baseY;
+                params.width = baseW;
+                params.height = baseH;
+                try {
+                    windowManager.updateViewLayout(BubbleView.this, params);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+        previewLinkAnimator = animator;
+        animator.start();
+    }
+
+    public void cancelPreviewLinkAnimator() {
+        ValueAnimator animator = previewLinkAnimator;
+        previewLinkAnimator = null;
+        if (animator != null) animator.cancel();
+    }
+
+    public int[] captureMorphState() {
+        return new int[]{params.x, params.y, params.width, params.height};
+    }
+
+    /** 从当前位置连续形变到屏幕坐标 target，结束时淡出并回调。 */
+    public void morphTo(Rect target, long durationMs, Runnable onEnd) {
+        if (target == null) {
+            if (onEnd != null) onEnd.run();
+            return;
+        }
+        cancelMorphAnimator();
+        final int sx = params.x;
+        final int sy = params.y;
+        final int sw = params.width;
+        final int sh = params.height;
+        final int tw = Math.max(1, target.width());
+        final int th = Math.max(1, target.height());
+        ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(durationMs);
+        animator.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
+        animator.addUpdateListener(animation -> {
+            float f = (float) animation.getAnimatedValue();
+            params.x = Math.round(sx + (target.left - sx) * f);
+            params.y = Math.round(sy + (target.top - sy) * f);
+            params.width = Math.max(1, Math.round(sw + (tw - sw) * f));
+            params.height = Math.max(1, Math.round(sh + (th - sh) * f));
+            setAlpha(1f - f * 0.85f);
+            try {
+                windowManager.updateViewLayout(this, params);
+            } catch (Throwable ignored) {
+            }
+        });
+        animator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                if (morphAnimator != animator) return;
+                morphAnimator = null;
+                if (onEnd != null) onEnd.run();
+            }
+        });
+        morphAnimator = animator;
+        animator.start();
+    }
+
+    /** 卡片结束后从形变位置连续回到原气泡位置。 */
+    public void restoreFromMorph(int[] state, long durationMs, Runnable onEnd) {
+        if (state == null || state.length < 4) {
+            if (onEnd != null) onEnd.run();
+            return;
+        }
+        cancelMorphAnimator();
+        final int sx = params.x;
+        final int sy = params.y;
+        final int sw = params.width;
+        final int sh = params.height;
+        final int tx = state[0];
+        final int ty = state[1];
+        final int tw = Math.max(1, state[2]);
+        final int th = Math.max(1, state[3]);
+        ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+        animator.setDuration(durationMs);
+        animator.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
+        animator.addUpdateListener(animation -> {
+            float f = (float) animation.getAnimatedValue();
+            params.x = Math.round(sx + (tx - sx) * f);
+            params.y = Math.round(sy + (ty - sy) * f);
+            params.width = Math.max(1, Math.round(sw + (tw - sw) * f));
+            params.height = Math.max(1, Math.round(sh + (th - sh) * f));
+            setAlpha(0.15f + f * 0.85f);
+            try {
+                windowManager.updateViewLayout(this, params);
+            } catch (Throwable ignored) {
+            }
+        });
+        animator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                if (morphAnimator != animator) return;
+                morphAnimator = null;
+                setAlpha(1f);
+                if (onEnd != null) onEnd.run();
+            }
+        });
+        morphAnimator = animator;
+        animator.start();
+    }
+
+    public void cancelMorphAnimator() {
+        ValueAnimator animator = morphAnimator;
+        morphAnimator = null;
+        if (animator != null) animator.cancel();
     }
 
     /** Bounds of the visible main bubble, excluding the transparent overlay padding. */
@@ -798,7 +999,12 @@ public final class BubbleView extends View {
             case MotionEvent.ACTION_CANCEL:
                 mainHandler.removeCallbacks(longPressAction);
                 pointerDown = false;
-                if (dragging) finishDrag();
+                if (dragging) {
+                    bottomDismissArmed = false;
+                    if (dismissTarget != null) dismissTarget.hide();
+                    animate().scaleX(1f).scaleY(1f).setDuration(140L).start();
+                    dragging = false;
+                }
                 return true;
             default:
                 return true;
@@ -850,9 +1056,11 @@ public final class BubbleView extends View {
         canvas.scale(badgeScale, badgeScale, x, y);
         badgeShadowPaint.setShader(new RadialGradient(x, y + dp(1.5f), radius + dp(4f),
                 Color.argb(70, 0, 0, 0), Color.TRANSPARENT, Shader.TileMode.CLAMP));
+        MaterialPalette monet = systemPalette != null ? systemPalette : palette;
+        int badgeTop = withAlpha(monet.surfaceContainerLow, darkMode ? 240 : 248);
+        int badgeBottom = withAlpha(monet.primaryContainer, darkMode ? 235 : 240);
         badgeCorePaint.setShader(new RadialGradient(x - dp(3f), y - dp(4f), radius * 1.45f,
-                Color.argb(245, 255, 255, 255), Color.argb(220, 212, 235, 247),
-                Shader.TileMode.CLAMP));
+                badgeTop, badgeBottom, Shader.TileMode.CLAMP));
         canvas.drawCircle(x, y + dp(1.5f), radius + dp(4f), badgeShadowPaint);
         canvas.drawCircle(x, y, radius, badgeCorePaint);
         canvas.drawCircle(x, y, radius - dp(0.8f), badgeRingPaint);
@@ -924,26 +1132,31 @@ public final class BubbleView extends View {
         shadowPaint.setShader(shadowGradient);
         canvas.drawCircle(cx, cy + dp(3f), coreRadius + dp(7f), shadowPaint);
 
-        // Translucent glass core: the radial gradient keeps the bubble see-through.
+        // 玻璃主体：使用图标取色的径向渐变。
         corePaint.setShader(coreGradient);
         canvas.drawCircle(cx, cy, coreRadius, corePaint);
         canvas.drawCircle(cx, cy, coreRadius - dp(1f), ringPaint);
 
-        // Frosted refraction / edge highlight, the layer that reads as "glass".
+        // 磨砂折射层（色散已移除）。
         drawBackgroundRefraction(canvas, cx, cy, coreRadius);
 
         // The icon may be configured larger than the glass core (up to 150%); clip it to the
         // core so a full-bleed icon can never paint over the bubble rim.
         int iconSave = canvas.save();
         coreClip.reset();
-        coreClip.addCircle(cx, cy, coreRadius - dp(0.6f), Path.Direction.CW);
+        // 裁剪留出边框宽度 + 余量，避免放大后的图标压住圆环
+        // 图标可以一直画到圆环内沿：圆环在图标之后重绘，不会让图标压住边框
+        float iconClipRadius = coreRadius - dp(0.8f);
+        coreClip.addCircle(cx, cy, iconClipRadius, Path.Direction.CW);
         canvas.clipPath(coreClip);
-        drawIcon(canvas, cx, cy);
+        drawIcon(canvas, cx, cy, iconClipRadius + dp(0.8f));
         canvas.restoreToCount(iconSave);
+        // 图标之后再补一次圆环，保证边框始终在最上层
+        canvas.drawCircle(cx, cy, coreRadius - dp(1f), ringPaint);
 
-        highlightPaint.setColor(Color.argb(145, 255, 255, 255));
-        canvas.drawArc(highlightArc, 205f, 74f, false, highlightPaint);
+
     }
+
 
     /** Frosted-glass refraction and edge dispersion drawn on top of the translucent core. */
     private void drawBackgroundRefraction(Canvas canvas, float cx, float cy, float radius) {
@@ -966,15 +1179,6 @@ public final class BubbleView extends View {
         canvas.drawOval(cx - radius * 0.78f, cy - radius * 0.68f,
                 cx + radius * 0.82f, cy + radius * 0.72f, refractionPaint);
         refractionPaint.setStyle(Paint.Style.FILL);
-        dispersionPaint.setStyle(Paint.Style.STROKE);
-        dispersionPaint.setStrokeWidth(dp(1.55f));
-        dispersionPaint.setStrokeCap(Paint.Cap.ROUND);
-        dispersionPaint.setAntiAlias(true);
-        dispersionPaint.setShader(glassEdgeGradient);
-        dispersionPaint.setColor(Color.WHITE);
-        dispersionPaint.setStrokeWidth(dp(1.15f));
-        canvas.drawCircle(cx, cy, radius - dp(0.7f), dispersionPaint);
-        dispersionPaint.setShader(null);
         canvas.restoreToCount(save);
     }
 
@@ -1035,6 +1239,10 @@ public final class BubbleView extends View {
     @Override
     protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
+        rebuildGlassShaders();
+    }
+
+    private void rebuildGlassShaders() {
         // Shaders live in the design space; onDraw applies bubbleScale to the canvas.
         float cx = designSize / 2f;
         float cy = designSize / 2f;
@@ -1043,23 +1251,23 @@ public final class BubbleView extends View {
                 cx, cy + dp(3f), coreRadius + dp(7f),
                 darkMode ? Color.argb(105, 0, 0, 0) : Color.argb(76, 0, 0, 0),
                 Color.TRANSPARENT, Shader.TileMode.CLAMP);
+        int glassTop = withAlpha(palette == null
+                ? (darkMode ? Color.argb(210, 45, 60, 74) : Color.argb(206, 255, 255, 255))
+                : palette.surfaceContainerHighest, darkMode ? 210 : 206);
+        int glassBottom = withAlpha(palette == null
+                ? (darkMode ? Color.argb(168, 24, 34, 44) : Color.argb(150, 226, 234, 242))
+                : palette.surfaceContainer, darkMode ? 168 : 150);
         coreGradient = new RadialGradient(
                 cx - dp(7f), cy - dp(8f), coreRadius * 1.35f,
-                darkMode ? Color.argb(125, 133, 171, 194) : Color.argb(122, 255, 255, 255),
-                darkMode ? Color.argb(90, 45, 65, 79) : Color.argb(68, 226, 234, 242),
-                Shader.TileMode.CLAMP);
-        highlightArc.set(
-                cx - coreRadius + dp(4f), cy - coreRadius + dp(4f),
-                cx + coreRadius - dp(4f), cy + coreRadius - dp(4f));
-        glassEdgeGradient = new SweepGradient(cx, cy,
-                new int[]{Color.argb(darkMode ? 110 : 135, 255, 255, 255),
-                        Color.argb(darkMode ? 72 : 92, 170, 220, 242),
-                        Color.argb(darkMode ? 58 : 78, 225, 192, 220),
-                        Color.argb(darkMode ? 110 : 135, 255, 255, 255)}, null);
+                glassTop, glassBottom, Shader.TileMode.CLAMP);
     }
 
     private void drawIcon(Canvas canvas, float cx, float cy) {
-        float radius = dp(ICON_RADIUS_DP) * iconScale;
+        drawIcon(canvas, cx, cy, dp(ICON_RADIUS_DP) * 1.5f);
+    }
+
+    private void drawIcon(Canvas canvas, float cx, float cy, float maxRadius) {
+        float radius = Math.min(dp(ICON_RADIUS_DP) * iconScale, maxRadius);
         if (incomingIcon == null || outgoingIcon == null) {
             if (icon != null) BubbleIconRenderer.draw(canvas, icon, cx, cy, radius, iconClip);
             return;
@@ -1217,6 +1425,33 @@ public final class BubbleView extends View {
         }
     }
 
+    /** 轻震动：直接走 Vibrator，避免悬浮窗里 performHapticFeedback 被系统忽略。 */
+    private void vibrateLight() {
+        try {
+            android.os.Vibrator vibrator =
+                    (android.os.Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
+            if (vibrator == null || !vibrator.hasVibrator()) return;
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                vibrator.vibrate(android.os.VibrationEffect.createOneShot(
+                        18L, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vibrator.vibrate(18L);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private boolean isOverDismissTarget() {
+        if (dismissTarget == null || !dismissTarget.isAttached()) return false;
+        int[] center = new int[2];
+        dismissTarget.center(center);
+        float bx = params.x + viewSize / 2f;
+        float by = params.y + viewSize / 2f;
+        float reach = dismissTarget.radiusPx() + viewSize * 0.3f;
+        return (bx - center[0]) * (bx - center[0]) + (by - center[1]) * (by - center[1])
+                <= reach * reach;
+    }
+
     private void beginDrag() {
         if (!pointerDown || dismissing || !attached) return;
         dragging = true;
@@ -1228,6 +1463,7 @@ public final class BubbleView extends View {
         stopDockBreathing();
         setAlpha(1f);
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        if (dismissTarget != null) dismissTarget.show();
         if (dragStartedAction != null) dragStartedAction.run();
         animate().cancel();
         animate().scaleX(1.08f).scaleY(1.08f).setDuration(140L).start();
@@ -1248,6 +1484,18 @@ public final class BubbleView extends View {
         params.x = Math.round(clamp(
                 downWindowX + distanceX, -viewSize / 2f, screenWidth - viewSize / 2f));
         params.y = Math.round(clamp(downWindowY + distanceY, safeTop, safeBottom));
+        boolean armed = isOverDismissTarget();
+        if (armed != bottomDismissArmed) {
+            bottomDismissArmed = armed;
+            // 进入关闭靶时给一次触感反馈
+            if (armed) vibrateLight();
+            if (dismissTarget != null) dismissTarget.setHighlighted(armed);
+            animate().scaleX(armed ? 0.55f : 1f).scaleY(armed ? 0.55f : 1f)
+                    .setDuration(140L)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.5f))
+                    .start();
+            invalidate();
+        }
         try {
             windowManager.updateViewLayout(this, params);
         } catch (Throwable ignored) {
@@ -1256,7 +1504,16 @@ public final class BubbleView extends View {
 
     private void finishDrag() {
         dragging = false;
+        boolean hitTarget = bottomDismissArmed;
+        bottomDismissArmed = false;
+        invalidate();
         params.y = Math.round(clamp(params.y, safeTop, safeBottom));
+        if (hitTarget && dismissTarget != null) {
+            flyIntoDismissTarget();
+            return;
+        }
+        if (dismissTarget != null) dismissTarget.hide();
+        animate().scaleX(1f).scaleY(1f).setDuration(160L).start();
         if (params.y >= safeBottom - dp(52f)) {
             dismissToBottom();
             return;
@@ -1291,6 +1548,39 @@ public final class BubbleView extends View {
                 mainHandler.postDelayed(timeoutAction, timeoutSeconds * 1000L);
             }
         }
+    }
+
+    /** 命中关闭靶：气泡飞向靶心、缩小淡出后关闭全部。 */
+    private void flyIntoDismissTarget() {
+        if (!attached || dismissing) return;
+        dismissing = true;
+        Runnable action = bottomDismissAction;
+        int[] center = new int[2];
+        dismissTarget.center(center);
+        float dx = center[0] - (params.x + params.width / 2f);
+        float dy = center[1] - (params.y + params.height / 2f);
+        if (action != null) action.run();
+        mainHandler.removeCallbacks(timeoutAction);
+        mainHandler.removeCallbacks(longPressAction);
+        stopLandingAnimation();
+        stopDockBreathing();
+        animate().cancel();
+        animate()
+                .translationX(dx)
+                .translationY(dy)
+                .scaleX(0.2f)
+                .scaleY(0.2f)
+                .alpha(0f)
+                .setDuration(240L)
+                .setInterpolator(new DecelerateInterpolator(1.6f))
+                .setListener(new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                        removeImmediately();
+                        if (dismissTarget != null) dismissTarget.hide();
+                    }
+                })
+                .start();
     }
 
     private void dismissToBottom() {

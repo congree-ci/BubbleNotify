@@ -324,6 +324,36 @@ final class ImmediateSuggestionController {
                         MaterialSuggestionIcon.PHONE);
                 return;
             }
+            case ClipboardClassifier.KIND_SHARE_CODE: {
+                Intent launch = packageManager.getLaunchIntentForPackage(result.value);
+                if (launch == null) return;
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                String label = appLabel(result.value);
+                showIntentSuggestion(id, launch,
+                        TextUtils.isEmpty(label) ? "用对应应用打开" : "用" + label + "打开口令",
+                        result.display, 15,
+                        MaterialSuggestionIcon.LINK);
+                return;
+            }
+            case ClipboardClassifier.KIND_SCHEDULE: {
+                long begin = 0L;
+                try {
+                    begin = Long.parseLong(result.value);
+                } catch (Throwable ignored) {
+                }
+                if (begin <= 0L) return;
+                Intent insert = new Intent(Intent.ACTION_INSERT)
+                        .setData(android.provider.CalendarContract.Events.CONTENT_URI)
+                        .putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, begin)
+                        .putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME,
+                                begin + 60L * 60L * 1000L)
+                        .putExtra(android.provider.CalendarContract.Events.TITLE,
+                                result.display)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                showIntentSuggestion(id, insert, "创建日程", result.display, 10,
+                        MaterialSuggestionIcon.CALENDAR);
+                return;
+            }
             case ClipboardClassifier.KIND_EXPRESS: {
                 String encoded = URLEncoder.encode(result.value, StandardCharsets.UTF_8);
                 showIntentSuggestion(id,
@@ -350,9 +380,59 @@ final class ImmediateSuggestionController {
             case ClipboardClassifier.KIND_LINK: {
                 boolean shopping = result.kind == ClipboardClassifier.KIND_SHOPPING;
                 Uri uri = Uri.parse(result.value);
-                Intent preferred = isInstalled(result.appPackage)
-                        ? new Intent(Intent.ACTION_VIEW, uri).setPackage(result.appPackage)
-                        : preferredViewIntent(uri);
+                // 优先用已安装的对应应用打开，其次才走浏览器
+                if (isInstalled(result.appPackage)) {
+                    String hostName = ClipboardClassifier.hostOf(result.value);
+                    boolean shortLink = hostName != null && (
+                            hostName.endsWith("3.cn") || hostName.endsWith("tb.cn")
+                                    || hostName.endsWith("t.cn") || hostName.endsWith("b23.tv")
+                                    || hostName.endsWith("xhslink.com") || hostName.endsWith("v.douyin.com")
+                                    || hostName.endsWith("jd.hk"));
+                    // 短链常常不被目标 App 识别，改为直接启动应用（剪贴板里已有原文）
+                    Intent appIntent = shortLink
+                            ? (packageManager.getLaunchIntentForPackage(result.appPackage))
+                            : new Intent(Intent.ACTION_VIEW, uri).setPackage(result.appPackage);
+                    if (shortLink) {
+                        // 短链：后台展开重定向后再精确跳转，失败则只启动应用
+                        final String pkg = result.appPackage;
+                        final String raw = result.value;
+                        final String label = appLabel(pkg);
+                        final String shownHost = TextUtils.isEmpty(hostName) ? raw : hostName;
+                        Runnable action = () -> new Thread(() -> {
+                            String expanded = expandShortLink(raw);
+                            Intent intent = expanded == null ? null
+                                    : new Intent(Intent.ACTION_VIEW, Uri.parse(expanded))
+                                            .setPackage(pkg);
+                            if (intent == null) intent = packageManager.getLaunchIntentForPackage(pkg);
+                            if (intent == null) return;
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            final Intent target = intent;
+                            handler.post(() -> {
+                                try {
+                                    context.startActivity(target);
+                                } catch (Throwable error) {
+                                    host.logSuggestion("short link open failed", error);
+                                }
+                            });
+                        }, "bubble-shortlink").start();
+                        host.showSuggestion(new Suggestion(id, context.getPackageName(),
+                                new MaterialSuggestionIcon(shopping
+                                        ? MaterialSuggestionIcon.PACKAGE
+                                        : MaterialSuggestionIcon.LINK),
+                                null,
+                                TextUtils.isEmpty(label) ? "用对应应用打开" : "用" + label + "打开",
+                                shownHost, action, 15));
+                        return;
+                    }
+                    if (appIntent != null) appIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    String label = appLabel(result.appPackage);
+                    showClipboardIntentSuggestion(id, appIntent,
+                            TextUtils.isEmpty(label) ? "用对应应用打开" : "用" + label + "打开",
+                            TextUtils.isEmpty(hostName) ? result.value : hostName,
+                            shopping ? MaterialSuggestionIcon.PACKAGE : MaterialSuggestionIcon.LINK);
+                    return;
+                }
+                Intent preferred = preferredViewIntent(uri);
                 ResolveInfo target = packageManager.resolveActivity(
                         preferred, PackageManager.MATCH_DEFAULT_ONLY);
                 boolean appSpecific = target != null && target.activityInfo != null
@@ -388,6 +468,43 @@ final class ImmediateSuggestionController {
                 return;
             }
             default:
+        }
+    }
+
+    /** 应用名，取不到时返回 null。 */
+    /** 展开短链：手动跟随 3 次以内重定向，失败返回 null。 */
+    private String expandShortLink(String url) {
+        String current = url;
+        try {
+            for (int hop = 0; hop < 4; hop++) {
+                java.net.HttpURLConnection connection =
+                        (java.net.HttpURLConnection) new java.net.URL(current).openConnection();
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(4000);
+                connection.setReadTimeout(4000);
+                connection.setRequestMethod("GET");
+                connection.setRequestProperty("User-Agent",
+                        "Mozilla/5.0 (Linux; Android 15) BubbleNotify/1.0");
+                int code = connection.getResponseCode();
+                String location = connection.getHeaderField("Location");
+                connection.disconnect();
+                if (code < 300 || code >= 400 || TextUtils.isEmpty(location)) break;
+                current = new java.net.URL(new java.net.URL(current), location).toString();
+            }
+            return current.equals(url) ? null : current;
+        } catch (Throwable error) {
+            host.logSuggestion("short link expansion failed", error);
+            return null;
+        }
+    }
+
+    private String appLabel(String packageName) {
+        if (TextUtils.isEmpty(packageName)) return null;
+        try {
+            return packageManager.getApplicationLabel(
+                    packageManager.getApplicationInfo(packageName, 0)).toString();
+        } catch (Throwable ignored) {
+            return null;
         }
     }
 

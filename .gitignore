@@ -22,3 +22,7 @@ keystore/
 # OS noise
 .DS_Store
 Thumbs.db
+
+# Local working files
+.backup/
+.todo.md
